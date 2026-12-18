@@ -32,7 +32,7 @@ class AppDatabase {
 
     return openDatabase(
       path,
-      version: 18,
+      version: 19,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onConfigure: _onConfigure,
@@ -215,6 +215,12 @@ class AppDatabase {
       await _addColumnIfMissing(
           db, 'cashier_cash_movements', 'cash_payout_id', 'TEXT');
     }
+    if (oldVersion < 19) {
+      // Log lokal void item & waste Meja Titipan agar tercetak di struk &
+      // laporan tutup kasir (menutup celah void item titipan tak tampak di closing).
+      await db.execute(_orderItemVoidsSql);
+      await db.execute(_orderItemVoidsIndexSql);
+    }
   }
 
   static Future<void> _addColumnIfMissing(
@@ -301,6 +307,29 @@ class AppDatabase {
   static const String _productAddonsIndexSql =
       'CREATE INDEX IF NOT EXISTS idx_addons_product '
       'ON product_addons(product_id, is_deleted, sort_order)';
+
+  // Audit lokal void item (meja biasa & waste Meja Titipan) untuk transparansi
+  // laporan & struk tutup kasir / tukar shift.
+  static const String _orderItemVoidsSql = '''
+    CREATE TABLE IF NOT EXISTS order_item_voids (
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL,
+      order_id TEXT NOT NULL,
+      table_number TEXT NOT NULL,
+      is_holding INTEGER NOT NULL DEFAULT 0,
+      product_name TEXT NOT NULL,
+      qty INTEGER NOT NULL,
+      price REAL NOT NULL,
+      subtotal REAL NOT NULL,
+      voided_by TEXT NOT NULL,
+      void_reason TEXT NOT NULL DEFAULT '',
+      voided_at DATETIME NOT NULL
+    )
+  ''';
+
+  static const String _orderItemVoidsIndexSql =
+      'CREATE INDEX IF NOT EXISTS idx_order_item_voids_voided_at '
+      'ON order_item_voids(voided_at)';
 
   // Antrian cetak dapur/bar (durable + retry). Struk kasir TIDAK lewat sini.
   static const String _kitchenPrintJobsSql = '''
@@ -700,6 +729,10 @@ class AppDatabase {
         registered_by TEXT
       )
     ''');
+
+    // Local audit log for item voids & Meja Titipan waste
+    await db.execute(_orderItemVoidsSql);
+    await db.execute(_orderItemVoidsIndexSql);
 
     // Kitchen/Bar Print Jobs (durable queue + retry)
     await db.execute(_kitchenPrintJobsSql);

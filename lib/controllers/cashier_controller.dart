@@ -897,14 +897,15 @@ class CashierController extends ChangeNotifier {
   Future<bool> verifyVoidPin(String pin) async =>
       (await _voidAuthorizer(pin)) != null;
 
-  /// Nama pihak yang mengotorisasi VOID dari [pin], atau null bila tidak
-  /// berwenang. PIN void bersama → nama kasir aktif; PIN user admin/manager/svp
-  /// → nama user tsb.
+  /// Nama pihak yang mengotorisasi aksi sensitif (void / titip / diskon /
+  /// kompliment) dari [pin], atau null bila tidak berwenang.
+  /// KEAMANAN: hanya menerima akun user aktif ber-role admin/manager/svp
+  /// (fallback PIN bersama default '1234' dihapus agar kasir tidak bisa
+  /// mengotorisasi sendiri tanpa jejak nama penanggung jawab).
   Future<String?> _voidAuthorizer(String pin) async {
-    final stored = await _outletService.getVoidPin();
-    if (pin == stored) return _currentCashierName();
+    if (pin.trim().isEmpty) return null;
     try {
-      final user = await _authService.loginByPin(pin);
+      final user = await _authService.loginByPin(pin.trim());
       if (AuthService.voidAuthorizedRoles.contains(user.role)) {
         return user.fullName.isNotEmpty ? user.fullName : user.username;
       }
@@ -1006,7 +1007,10 @@ class CashierController extends ChangeNotifier {
   /// Titipkan satu item ke Meja Titipan (parked check) — wajib PIN Manager/SVP.
   /// Item dipindah tanpa cetak dapur ulang. Return 'ok' | 'invalid_pin' | 'error'.
   Future<String> parkItem(
-      {required String itemId, required String pin, int? qty}) async {
+      {required String itemId,
+      required String pin,
+      int? qty,
+      String reason = ''}) async {
     final authorizer = await _voidAuthorizer(pin);
     if (authorizer == null) return 'invalid_pin';
     if (_state.isProcessing) return 'error';
@@ -1014,7 +1018,8 @@ class CashierController extends ChangeNotifier {
     if (order == null) return 'error';
     _setState(_state.copyWith(isProcessing: true, clearError: true));
     try {
-      await _orderRepo.parkItem(itemId: itemId, qty: qty, movedBy: authorizer);
+      await _orderRepo.parkItem(
+          itemId: itemId, qty: qty, movedBy: authorizer, reason: reason);
       final remaining = await _orderRepo.getOrderItems(order.id);
       if (remaining.isEmpty) {
         _setState(_state.copyWith(
@@ -1109,13 +1114,14 @@ class CashierController extends ChangeNotifier {
     String reason = '',
     String? voidedBy,
   }) async {
-    if (!await verifyVoidPin(pin)) return 'invalid_pin';
+    final authorizer = await _voidAuthorizer(pin);
+    if (authorizer == null) return 'invalid_pin';
 
     _setState(_state.copyWith(isProcessing: true, clearError: true));
     try {
       await _orderRepo.voidPaidOrder(
         orderId: orderId,
-        voidedBy: voidedBy ?? await _currentCashierName(),
+        voidedBy: voidedBy ?? authorizer,
         reason: reason.isEmpty ? 'Dibatalkan kasir' : reason,
       );
       _setState(_state.copyWith(isProcessing: false));
@@ -1171,13 +1177,24 @@ class CashierController extends ChangeNotifier {
 
   /// Terapkan diskon ke order saat ini (persentase/fixed). Mengembalikan
   /// true bila berhasil; pesan error tersimpan di state bila gagal.
-  Future<bool> applyDiscountToCurrentOrder({
+  /// Terapkan diskon manual pada order aktif — WAJIB PIN Manager/SVP/Admin
+  /// (menutup celah Tarik Titipan → Diskon 100% tanpa otorisasi).
+  /// Mengembalikan 'ok' | 'invalid_pin' | 'error'.
+  Future<String> applyDiscountToCurrentOrder({
     required String chargeType, // 'percentage' | 'fixed'
     required double value,
+    required String pin,
     String note = '',
   }) async {
+    final authorizer = await _voidAuthorizer(pin);
+    if (authorizer == null) return 'invalid_pin';
     final order = _state.currentOrder;
-    if (order == null) return false;
+    if (order == null) return 'error';
+
+    final cleanNote = note.trim();
+    final auditNote = cleanNote.isEmpty
+        ? 'Otorisasi: $authorizer'
+        : '[Otorisasi: $authorizer] $cleanNote';
 
     _setState(_state.copyWith(isProcessing: true, clearError: true));
     try {
@@ -1185,18 +1202,18 @@ class CashierController extends ChangeNotifier {
         orderId: order.id,
         chargeType: chargeType,
         value: value,
-        note: note,
+        note: auditNote,
       );
       await _loadOrderItems(order.id);
       _setState(_state.copyWith(isProcessing: false));
-      return true;
+      return 'ok';
     } catch (e) {
       _setState(_state.copyWith(
         isProcessing: false,
         errorMessage:
             'Gagal menerapkan diskon: ${e.toString().replaceFirst('Exception: ', '')}',
       ));
-      return false;
+      return 'error';
     }
   }
 

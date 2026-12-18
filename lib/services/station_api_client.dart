@@ -482,10 +482,14 @@ class StationApiClient {
 
   /// Void item terkirim (per-unit). [qty] null → seluruh baris.
   Future<void> voidItem(String itemId,
-      {int? qty, required String voidedBy, String reason = ''}) async {
+      {int? qty,
+      required String pin,
+      required String voidedBy,
+      String reason = ''}) async {
     return _withRetry(idempotent: false, () async {
       await _dio.post('$_base/api/order-items/$itemId/void', data: {
         if (qty != null) 'qty': qty,
+        'pin': pin,
         'voided_by': voidedBy,
         'reason': reason,
       });
@@ -493,11 +497,17 @@ class StationApiClient {
   }
 
   /// Titipkan item ke Meja Titipan (per-unit).
-  Future<void> parkItem(String itemId, {int? qty, required String by}) async {
+  Future<void> parkItem(String itemId,
+      {int? qty,
+      required String pin,
+      required String by,
+      String reason = ''}) async {
     return _withRetry(idempotent: false, () async {
       await _dio.post('$_base/api/order-items/$itemId/park', data: {
         if (qty != null) 'qty': qty,
+        'pin': pin,
         'by': by,
+        'reason': reason,
       });
     });
   }
@@ -570,12 +580,14 @@ class StationApiClient {
     required String orderId,
     required String chargeType,
     required double value,
+    required String pin,
     String note = '',
   }) async {
     return _withRetry(() async {
       await _dio.post('$_base/api/orders/$orderId/discount', data: {
         'charge_type': chargeType,
         'value': value,
+        'pin': pin,
         'note': note,
       });
     });
@@ -584,12 +596,14 @@ class StationApiClient {
   /// Kompliment: gratiskan seluruh order (paritas kasir utama).
   Future<void> complimentOrder({
     required String orderId,
+    required String pin,
     required String complimentBy,
     String reason = '',
     String? createdBy,
   }) async {
     return _withRetry(idempotent: false, () async {
       await _dio.post('$_base/api/orders/$orderId/compliment', data: {
+        'pin': pin,
         'compliment_by': complimentBy,
         'reason': reason,
         if (createdBy != null) 'created_by': createdBy,

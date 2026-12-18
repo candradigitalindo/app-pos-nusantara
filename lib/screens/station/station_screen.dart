@@ -1136,45 +1136,76 @@ class _StationScreenState extends State<StationScreen> {
     );
   }
 
-  /// Otorisasi manajer: PIN → verifikasi ke Main POS → cek role. Return nama
-  /// authorizer, atau null bila batal/gagal/tak berwenang.
-  Future<String?> _managerAuth() async {
+  /// Otorisasi manajer: PIN + alasan wajib → verifikasi ke Main POS → cek role.
+  Future<({String pin, String by, String reason})?> _managerAuth({
+    String title = 'Otorisasi Manajer',
+    String reasonHint = 'Wajib diisi, mis. salah order / tamu batal',
+  }) async {
     _idleTimer?.cancel(); // jangan logout saat manajer sedang mengetik PIN
-    final ctrl = TextEditingController();
-    final pin = await showAppModal<String>(
+    final pinCtrl = TextEditingController();
+    final reasonCtrl = TextEditingController();
+    String? errText;
+    final res = await showAppModal<({String pin, String reason})>(
       context,
-      title: 'Otorisasi Manajer',
-      subtitle: 'Masukkan PIN Manager / SVP / Admin',
+      title: title,
+      subtitle: 'Masukkan PIN Manager / SVP / Admin & alasan',
       icon: Icons.lock_outline,
       accent: _accent,
       scrollable: false,
-      builder: (ctx) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: ctrl,
-            autofocus: true,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            maxLength: 6,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
-            decoration: const InputDecoration(
-                hintText: 'PIN', border: OutlineInputBorder()),
-          ),
-          const SizedBox(height: AppSpacing.xs),
-          AppButton(
-            label: 'Verifikasi',
-            accent: _accent,
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-          ),
-        ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setM) {
+          void submit() {
+            final p = pinCtrl.text.trim();
+            final r = reasonCtrl.text.trim();
+            if (p.isEmpty || r.isEmpty) {
+              setM(() => errText = 'PIN dan alasan wajib diisi');
+              return;
+            }
+            Navigator.pop(ctx, (pin: p, reason: r));
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: pinCtrl,
+                autofocus: true,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                maxLength: 8,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(
+                    labelText: 'PIN Manager / SVP',
+                    hintText: 'PIN',
+                    counterText: '',
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              TextField(
+                controller: reasonCtrl,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) => submit(),
+                decoration: InputDecoration(
+                    labelText: 'Alasan (wajib)',
+                    hintText: reasonHint,
+                    errorText: errText,
+                    border: const OutlineInputBorder()),
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              AppButton(
+                label: 'Verifikasi',
+                accent: _accent,
+                onPressed: submit,
+              ),
+            ],
+          );
+        },
       ),
     );
     _resetIdle();
-    if (pin == null || pin.isEmpty || !mounted) return null;
-    final user = await _controller.authPin(pin);
+    if (res == null || !mounted) return null;
+    final user = await _controller.authPin(res.pin);
     if (!mounted) return null;
     if (user == null) {
       showAppSnack(context, 'PIN salah', isError: true);
@@ -1186,7 +1217,10 @@ class _StationScreenState extends State<StationScreen> {
           isError: true);
       return null;
     }
-    return user['full_name'] as String? ?? 'Manager';
+    final by = (user['full_name'] as String?)?.isNotEmpty == true
+        ? user['full_name'] as String
+        : (user['username'] as String? ?? 'Manager');
+    return (pin: res.pin, by: by, reason: res.reason);
   }
 
   Future<void> _showDetailItemActions(Map m) async {
@@ -1231,16 +1265,28 @@ class _StationScreenState extends State<StationScreen> {
     if (n == null || !mounted) return;
 
     if (choice == 'void') {
-      final by = await _managerAuth();
-      if (by == null || !mounted) return;
-      final ok =
-          await _controller.voidDetailItem(itemId: itemId, qty: n, by: by);
+      final auth = await _managerAuth(
+          title: 'Void Item',
+          reasonHint: 'Wajib diisi, mis. salah input / tamu batal');
+      if (auth == null || !mounted) return;
+      final ok = await _controller.voidDetailItem(
+          itemId: itemId,
+          qty: n,
+          pin: auth.pin,
+          by: auth.by,
+          reason: auth.reason);
       _snackResult(ok, 'Item di-void');
     } else if (choice == 'titip') {
-      final by = await _managerAuth();
-      if (by == null || !mounted) return;
-      final ok =
-          await _controller.parkDetailItem(itemId: itemId, qty: n, by: by);
+      final auth = await _managerAuth(
+          title: 'Titip ke Meja Titipan',
+          reasonHint: 'Wajib diisi, mis. salah order, menu sudah dimasak');
+      if (auth == null || !mounted) return;
+      final ok = await _controller.parkDetailItem(
+          itemId: itemId,
+          qty: n,
+          pin: auth.pin,
+          by: auth.by,
+          reason: auth.reason);
       _snackResult(ok, 'Item dititip ke Meja Titipan');
     } else if (choice == 'move') {
       final target = await _moveTargetPicker();

@@ -452,12 +452,28 @@ class _CashierStationScreenState extends State<CashierStationScreen> {
       builder: (_) => const _DiscountForm(),
     );
     if (res == null || !mounted) return;
+    final auth = await showPinAuthDialog(
+      context,
+      title: 'Otorisasi Diskon',
+      actionLabel: 'Terapkan Diskon',
+      actionColor: _accent,
+      icon: Icons.percent_rounded,
+      askReason: false,
+      details: {
+        'Meja': _tableNumber,
+        'Diskon': res.type == 'percentage'
+            ? '${res.value.toStringAsFixed(0)}%'
+            : CurrencyHelper.format(res.value),
+      },
+    );
+    if (auth == null || !mounted) return;
     setState(() => _busy = true);
     try {
       await _api.applyDiscount(
         orderId: id,
         chargeType: res.type,
         value: res.value,
+        pin: auth.pin,
         note: res.note,
       );
       await _refreshOrder();
@@ -509,6 +525,7 @@ class _CashierStationScreenState extends State<CashierStationScreen> {
           : (user['username'] as String? ?? 'Manager');
       await _api.complimentOrder(
         orderId: id,
+        pin: auth.pin,
         complimentBy: by,
         reason: auth.reason,
         createdBy: _cashierName,
@@ -735,7 +752,7 @@ class _CashierStationScreenState extends State<CashierStationScreen> {
           ? user['full_name'] as String
           : (user['username'] as String? ?? 'Manager');
       await _api.voidItem(item['id'] as String,
-          qty: n, voidedBy: by, reason: auth.reason);
+          qty: n, pin: auth.pin, voidedBy: by, reason: auth.reason);
       await _refreshOrder();
       await _c.loadTables();
       if (!mounted) return;

@@ -233,6 +233,8 @@ class SettingsController extends ChangeNotifier {
       await db.transaction((txn) async {
         // Biaya tambahan per order (tidak punya cascade) — hapus eksplisit
         await txn.delete('order_additional_charges');
+        // Audit lokal void item
+        await txn.delete('order_item_voids');
         // Order → cascade ke order_items & payments
         await txn.delete('orders');
         // Transaksi → cascade ke transaction_items

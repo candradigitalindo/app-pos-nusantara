@@ -105,6 +105,18 @@ class CashierRepository {
     return tables;
   }
 
+  /// True bila masih ada minimal 1 item yang menggantung di Meja Titipan.
+  Future<bool> hasHeldItems({DatabaseExecutor? executor}) async {
+    final db = executor ?? await _db.database;
+    final rows = await db.rawQuery('''
+      SELECT 1 FROM order_items oi
+      JOIN orders o ON o.id = oi.order_id
+      WHERE o.is_holding = 1 AND o.payment_status != 'paid' AND o.voided_at IS NULL
+      LIMIT 1
+    ''');
+    return rows.isNotEmpty;
+  }
+
   /// Ringkasan meja untuk pesan error (maksimal 3 nomor, sisanya diringkas).
   static String describeUnpaidTables(List<String> tables) {
     if (tables.length <= 3) {
@@ -208,6 +220,16 @@ class CashierRepository {
       final now = _now();
 
       final current = await _requireOpenShift(currentShiftId, executor: txn);
+
+      // Meja Titipan wajib diselesaikan (ditarik ke tagihan atau di-Void waste
+      // dengan PIN Manager) sebelum tukar shift agar barang tidak mengendap
+      // lintas shift / lintas hari.
+      if (await hasHeldItems(executor: txn)) {
+        throw Exception(
+          'Masih ada item yang tertitip di Meja Titipan. '
+          'Tarik ke tagihan tamu atau Void (waste) dengan PIN Manager dulu sebelum tukar shift.',
+        );
+      }
 
       final totals = await _calculateShiftTotals(currentShiftId,
           executor: txn, cutoff: now);
@@ -783,6 +805,43 @@ class CashierRepository {
     final voidCount = (voidRows.first['cnt'] as num?)?.toInt() ?? 0;
     final voidTotal = (voidRows.first['total'] as num?)?.toDouble() ?? 0;
 
+    // Void item per baris (dibedakan: void item meja biasa vs void waste dari Meja Titipan).
+    final itemVoidRows = await db.rawQuery(
+      '''
+      SELECT is_holding, product_name, qty, subtotal, table_number, voided_by, void_reason, voided_at
+      FROM order_item_voids
+      WHERE voided_at >= ? AND voided_at < ?
+      ORDER BY voided_at DESC
+    ''',
+      [since, until],
+    );
+    var voidItemCount = 0;
+    var voidItemTotal = 0.0;
+    var heldVoidCount = 0;
+    var heldVoidTotal = 0.0;
+    final voidItemDetails = <Map<String, dynamic>>[];
+    for (final r in itemVoidRows) {
+      final isHold = ((r['is_holding'] as num?)?.toInt() ?? 0) == 1;
+      final sub = (r['subtotal'] as num?)?.toDouble() ?? 0;
+      if (isHold) {
+        heldVoidCount++;
+        heldVoidTotal += sub;
+      } else {
+        voidItemCount++;
+        voidItemTotal += sub;
+      }
+      voidItemDetails.add({
+        'is_holding': isHold,
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': (r['qty'] as num?)?.toInt() ?? 0,
+        'subtotal': sub,
+        'table_number': (r['table_number'] as String?) ?? '',
+        'voided_by': (r['voided_by'] as String?) ?? '',
+        'void_reason': (r['void_reason'] as String?) ?? '',
+        'voided_at': (r['voided_at'] as String?) ?? '',
+      });
+    }
+
     // Titipan: item yang SEDANG di Meja Titipan (snapshot saat tutup — kontrol).
     // Bukan jendela waktu; menunjukkan barang menggantung yang belum terjual.
     final heldRows = await db.rawQuery('''
@@ -826,6 +885,11 @@ class CashierRepository {
       'compliment_total': complimentTotal,
       'void_count': voidCount,
       'void_total': voidTotal,
+      'void_item_count': voidItemCount,
+      'void_item_total': voidItemTotal,
+      'held_void_count': heldVoidCount,
+      'held_void_total': heldVoidTotal,
+      'void_item_details': voidItemDetails,
       'held_count': heldCount, // item di Meja Titipan (belum terjual)
       'held_total': heldTotal,
     };

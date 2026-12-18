@@ -3314,9 +3314,18 @@ class _CloseShiftDialogState extends State<CloseShiftDialog> {
                   final kTot = (r['compliment_total'] as num?)?.toDouble() ?? 0;
                   final vCnt = (r['void_count'] as num?)?.toInt() ?? 0;
                   final vTot = (r['void_total'] as num?)?.toDouble() ?? 0;
+                  final viCnt = (r['void_item_count'] as num?)?.toInt() ?? 0;
+                  final viTot = (r['void_item_total'] as num?)?.toDouble() ?? 0;
+                  final hvCnt = (r['held_void_count'] as num?)?.toInt() ?? 0;
+                  final hvTot = (r['held_void_total'] as num?)?.toDouble() ?? 0;
                   final hCnt = (r['held_count'] as num?)?.toInt() ?? 0;
                   final hTot = (r['held_total'] as num?)?.toDouble() ?? 0;
-                  if (dCnt == 0 && kCnt == 0 && vCnt == 0 && hCnt == 0) {
+                  if (dCnt == 0 &&
+                      kCnt == 0 &&
+                      vCnt == 0 &&
+                      viCnt == 0 &&
+                      hvCnt == 0 &&
+                      hCnt == 0) {
                     return const SizedBox.shrink();
                   }
                   return Padding(
@@ -3349,9 +3358,23 @@ class _CloseShiftDialogState extends State<CloseShiftDialog> {
                               icon: Icons.card_giftcard_outlined,
                               iconColor: AppColors.moduleWaiter),
                           const SizedBox(height: 6),
-                          _row('Void ($vCnt)', CurrencyHelper.format(vTot),
+                          _row('Void Order ($vCnt)', CurrencyHelper.format(vTot),
                               icon: Icons.block_outlined,
                               iconColor: AppColors.danger),
+                          if (viCnt > 0) ...[
+                            const SizedBox(height: 6),
+                            _row('Void Item ($viCnt)',
+                                CurrencyHelper.format(viTot),
+                                icon: Icons.remove_circle_outline,
+                                iconColor: AppColors.danger),
+                          ],
+                          if (hvCnt > 0) ...[
+                            const SizedBox(height: 6),
+                            _row('Void Titipan/Waste ($hvCnt)',
+                                CurrencyHelper.format(hvTot),
+                                icon: Icons.delete_forever_outlined,
+                                iconColor: AppColors.danger),
+                          ],
                           if (hCnt > 0) ...[
                             const SizedBox(height: 6),
                             _row('Titipan blm terjual ($hCnt)',
@@ -3863,9 +3886,18 @@ class _SwapShiftDialogState extends State<_SwapShiftDialog> {
                   final kTot = (r['compliment_total'] as num?)?.toDouble() ?? 0;
                   final vCnt = (r['void_count'] as num?)?.toInt() ?? 0;
                   final vTot = (r['void_total'] as num?)?.toDouble() ?? 0;
+                  final viCnt = (r['void_item_count'] as num?)?.toInt() ?? 0;
+                  final viTot = (r['void_item_total'] as num?)?.toDouble() ?? 0;
+                  final hvCnt = (r['held_void_count'] as num?)?.toInt() ?? 0;
+                  final hvTot = (r['held_void_total'] as num?)?.toDouble() ?? 0;
                   final hCnt = (r['held_count'] as num?)?.toInt() ?? 0;
                   final hTot = (r['held_total'] as num?)?.toDouble() ?? 0;
-                  if (dCnt == 0 && kCnt == 0 && vCnt == 0 && hCnt == 0) {
+                  if (dCnt == 0 &&
+                      kCnt == 0 &&
+                      vCnt == 0 &&
+                      viCnt == 0 &&
+                      hvCnt == 0 &&
+                      hCnt == 0) {
                     return const SizedBox.shrink();
                   }
                   Widget line(
@@ -3910,7 +3942,13 @@ class _SwapShiftDialogState extends State<_SwapShiftDialog> {
                           line(Icons.card_giftcard_outlined,
                               AppColors.moduleWaiter, 'Kompliment ($kCnt)', kTot),
                           line(Icons.block_outlined, AppColors.danger,
-                              'Void ($vCnt)', vTot),
+                              'Void Order ($vCnt)', vTot),
+                          if (viCnt > 0)
+                            line(Icons.remove_circle_outline, AppColors.danger,
+                                'Void Item ($viCnt)', viTot),
+                          if (hvCnt > 0)
+                            line(Icons.delete_forever_outlined, AppColors.danger,
+                                'Void Titipan/Waste ($hvCnt)', hvTot),
                           if (hCnt > 0)
                             line(Icons.inventory_2_outlined, AppColors.warning,
                                 'Titipan blm terjual ($hCnt)', hTot),

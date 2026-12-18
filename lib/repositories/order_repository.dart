@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 
 import '../database/database.dart';
 import '../services/app_events.dart';
@@ -143,7 +144,7 @@ class OrderRepository {
   Future<List<Order>> getRecentPaidOrders({int limit = 50}) async {
     final results = await _db.query(
       'orders',
-      where: "payment_status = 'paid' AND voided_at IS NULL",
+      where: "payment_status = 'paid' AND voided_at IS NULL AND is_holding = 0",
       orderBy: 'updated_at DESC',
       limit: limit,
     );
@@ -160,6 +161,7 @@ class OrderRepository {
   }) async {
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isVoided) throw Exception('Order sudah di-void');
     if (!order.isPaid) {
       throw Exception('Hanya transaksi yang sudah dibayar yang bisa di-void');
@@ -324,6 +326,7 @@ class OrderRepository {
 
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isPaid) throw Exception('Order sudah dibayar');
     if (order.isVoided) throw Exception('Order sudah di-void');
 
@@ -732,49 +735,82 @@ class OrderRepository {
     String reason = '',
     int? qty,
   }) async {
-    final item = await _getOrderItem(itemId);
-    if (item == null) throw Exception('Item tidak ditemukan');
-    final order = await getOrderById(item.orderId);
-    if (order == null) throw Exception('Order tidak ditemukan');
-    if (order.isPaid) throw Exception('Order sudah dibayar');
-    if (order.isVoided) throw Exception('Order sudah dibatalkan');
-    if (order.paidAmount > 0) {
-      throw Exception(
-          'Order sudah ada pembayaran sebagian, tidak bisa hapus item');
-    }
-
-    final n = (qty == null || qty >= item.qty || qty < 1) ? item.qty : qty;
+    final db = await _db.database;
+    late final String orderId;
     final now = DateTime.now();
-    // Audit void (n unit) ke cloud SEBELUM baris diubah/dihapus.
-    await _enqueueOrderItemVoid(order, item, voidedBy, reason, now, voidQty: n);
 
-    if (n >= item.qty) {
-      await _db.delete('order_items', where: 'id = ?', whereArgs: [itemId]);
-    } else {
-      await _db.update(
-        'order_items',
-        {'qty': item.qty - n, 'updated_at': now.toIso8601String()},
-        where: 'id = ?',
-        whereArgs: [itemId],
+    // Mutasi item + log lokal order_item_voids + antrean outbox audit berjalan
+    // dalam SATU transaksi atomik — tidak mungkin item hilang tanpa jejak.
+    await db.transaction((txn) async {
+      final itemRows =
+          await txn.query('order_items', where: 'id = ?', whereArgs: [itemId]);
+      if (itemRows.isEmpty) throw Exception('Item tidak ditemukan');
+      final item = OrderItem.fromMap(itemRows.first);
+      orderId = item.orderId;
+
+      final orderRows =
+          await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
+      if (orderRows.isEmpty) throw Exception('Order tidak ditemukan');
+      final order = Order.fromMap(orderRows.first);
+      if (order.isPaid) throw Exception('Order sudah dibayar');
+      if (order.isVoided) throw Exception('Order sudah dibatalkan');
+      if (order.paidAmount > 0) {
+        throw Exception(
+            'Order sudah ada pembayaran sebagian, tidak bisa hapus item');
+      }
+
+      final n = (qty == null || qty >= item.qty || qty < 1) ? item.qty : qty;
+      final eventId = Ulid.generate();
+
+      await txn.insert('order_item_voids', {
+        'id': eventId,
+        'item_id': item.id,
+        'order_id': order.id,
+        'table_number': order.tableNumber,
+        'is_holding': order.isHolding,
+        'product_name': item.productName,
+        'qty': n,
+        'price': item.price,
+        'subtotal': item.price * n,
+        'voided_by': voidedBy,
+        'void_reason': reason,
+        'voided_at': now.toIso8601String(),
+      });
+
+      if (n >= item.qty) {
+        await txn.delete('order_items', where: 'id = ?', whereArgs: [itemId]);
+      } else {
+        await txn.update(
+          'order_items',
+          {'qty': item.qty - n, 'updated_at': now.toIso8601String()},
+          where: 'id = ?',
+          whereArgs: [itemId],
+        );
+      }
+
+      await _enqueueOrderItemVoid(
+        order,
+        item,
+        voidedBy,
+        reason,
+        now,
+        voidQty: n,
+        eventId: eventId,
+        executor: txn,
       );
-    }
+    });
+
     // Subtotal berubah → pajak & total dihitung ulang.
-    await _reapplyAutoChargesAndRecalc(item.orderId);
+    await _reapplyAutoChargesAndRecalc(orderId);
     // Kirim status order terbaru (item & total) ke cloud.
-    await _enqueueOrder(item.orderId, 'upsert');
+    await _enqueueOrder(orderId, 'upsert');
     notifyDataChanged('order_updated');
   }
 
-  /// Pisahkan [qty] unit dari baris [itemId] menjadi baris BARU pada order yang
-  /// sama (mempertahankan status masak, notes, dst), lalu kurangi baris asal.
-  /// Kembalikan id baris hasil pisah. Bila [qty] >= qty baris, tak ada split →
-  /// kembalikan [itemId] apa adanya (operasi berlaku ke baris utuh).
-  Future<String> _splitLine(String itemId, int qty) async {
-    final item = await _getOrderItem(itemId);
-    if (item == null) throw Exception('Item tidak ditemukan');
-    if (qty >= item.qty || qty < 1) return itemId; // tak perlu split
-    final db = await _db.database;
-    final now = DateTime.now();
+  /// Pisahkan [qty] unit dari baris [item] di dalam transaksi aktif [txn].
+  Future<OrderItem> _splitLineTx(
+      DatabaseExecutor txn, OrderItem item, int qty, DateTime now) async {
+    if (qty >= item.qty || qty < 1) return item; // tak perlu split
     final newItem = OrderItem(
       id: Ulid.generate(),
       orderId: item.orderId,
@@ -794,52 +830,62 @@ class OrderRepository {
       createdAt: now,
       updatedAt: now,
     );
+    await txn.update(
+      'order_items',
+      {'qty': item.qty - qty, 'updated_at': now.toIso8601String()},
+      where: 'id = ?',
+      whereArgs: [item.id],
+    );
+    await txn.insert('order_items', newItem.toMap());
+    return newItem;
+  }
+
+  /// Pisahkan [qty] unit dari baris [itemId] menjadi baris BARU pada order yang
+  /// sama (mempertahankan status masak, notes, dst), lalu kurangi baris asal.
+  /// Kembalikan id baris hasil pisah. Bila [qty] >= qty baris, tak ada split →
+  /// kembalikan [itemId] apa adanya (operasi berlaku ke baris utuh).
+  Future<String> _splitLine(String itemId, int qty) async {
+    final item = await _getOrderItem(itemId);
+    if (item == null) throw Exception('Item tidak ditemukan');
+    if (qty >= item.qty || qty < 1) return itemId; // tak perlu split
+    final db = await _db.database;
+    final now = DateTime.now();
+    late final OrderItem created;
     await db.transaction((txn) async {
-      await txn.update(
-        'order_items',
-        {'qty': item.qty - qty, 'updated_at': now.toIso8601String()},
-        where: 'id = ?',
-        whereArgs: [itemId],
-      );
-      await txn.insert('order_items', newItem.toMap());
+      created = await _splitLineTx(txn, item, qty, now);
     });
-    return newItem.id;
+    return created.id;
   }
 
   /// Outbox: audit void item ke cloud (entityType 'order_item_void').
   /// [voidQty] = jumlah unit yang di-void (default: seluruh qty baris).
   Future<void> _enqueueOrderItemVoid(
       Order order, OrderItem item, String voidedBy, String reason, DateTime now,
-      {int? voidQty}) async {
+      {int? voidQty, String? eventId, DatabaseExecutor? executor}) async {
     final q = voidQty ?? item.qty;
-    try {
-      // Audit mencatat aksi, bukan hanya snapshot item. Dua aksi pada item
-      // yang sama saat offline harus memiliki entri outbox berbeda.
-      final eventId = Ulid.generate();
-      await _sync.enqueue(
-        entityType: 'order_item_void',
-        entityId: eventId,
-        operation: 'create',
-        payload: {
-          'event_id': eventId,
-          'local_id': item.id,
-          'order_id': order.id,
-          'table_number': order.tableNumber,
-          'product_name': item.productName,
-          'menu_kind': item.menuKind,
-          'qty': q,
-          'price': item.price,
-          'subtotal': item.price * q,
-          'category_id': item.categoryId,
-          'waiter_name': item.waiterName,
-          'voided_by': voidedBy, // manager/SVP yang mengotorisasi
-          'void_reason': reason,
-          'voided_at': _isoUtc(now), // UTC + Z
-        },
-      );
-    } catch (e) {
-      debugPrint('enqueueOrderItemVoid error: $e');
-    }
+    final id = eventId ?? Ulid.generate();
+    await _sync.enqueue(
+      entityType: 'order_item_void',
+      entityId: id,
+      operation: 'create',
+      executor: executor,
+      payload: {
+        'event_id': id,
+        'local_id': item.id,
+        'order_id': order.id,
+        'table_number': order.tableNumber,
+        'product_name': item.productName,
+        'menu_kind': item.menuKind,
+        'qty': q,
+        'price': item.price,
+        'subtotal': item.price * q,
+        'category_id': item.categoryId,
+        'waiter_name': item.waiterName,
+        'voided_by': voidedBy, // manager/SVP yang mengotorisasi
+        'void_reason': reason,
+        'voided_at': _isoUtc(now), // UTC + Z
+      },
+    );
   }
 
   Future<void> _requireCompletePaymentHistory(
@@ -867,6 +913,7 @@ class OrderRepository {
 
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isPaid) throw Exception('Tagihan sudah lunas');
 
     // Check for active shift
@@ -1138,6 +1185,7 @@ class OrderRepository {
 
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isPaid) throw Exception('Tagihan sudah lunas');
 
     // Sama seperti processPayment: tolak bila tak ada shift aktif. Tanpa ini,
@@ -1307,6 +1355,7 @@ class OrderRepository {
 
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isPaid) throw Exception('Order sudah dibayar');
     if (order.paidAmount > 0) {
       throw Exception('Diskon tidak bisa setelah ada pembayaran');
@@ -1375,6 +1424,7 @@ class OrderRepository {
 
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
     if (order.isPaid) throw Exception('Order sudah dibayar');
     if (order.isVoided) throw Exception('Order sudah di-void');
     if (order.paidAmount > 0) {
@@ -1469,6 +1519,7 @@ class OrderRepository {
     final now = DateTime.now();
     final order = await getOrderById(orderId);
     if (order == null) throw Exception('Order tidak ditemukan');
+    if (order.isHolding == 1) throw Exception(_holdingOrderDeniedMsg);
 
     // Meja tujuan tidak boleh punya order aktif lain: dua order pada satu
     // meja membuat order lama TERSEMBUNYI dari tampilan meja (view hanya
@@ -1528,6 +1579,9 @@ class OrderRepository {
     final source = await getOrderById(sourceOrderId);
     if (target == null || source == null) {
       throw Exception('Order tidak ditemukan');
+    }
+    if (target.isHolding == 1 || source.isHolding == 1) {
+      throw Exception(_holdingOrderDeniedMsg);
     }
     if (target.isPaid || source.isPaid) {
       throw Exception('Order sudah dibayar, tak bisa digabung');
@@ -1622,6 +1676,14 @@ class OrderRepository {
     if (source == null || target == null) {
       throw Exception('Order tidak ditemukan');
     }
+    if (source.isHolding == 1) {
+      throw Exception(
+          'Item di Meja Titipan wajib ditarik lewat fitur Tarik dari Titipan');
+    }
+    if (target.isHolding == 1) {
+      throw Exception(
+          'Menitipkan item wajib lewat fitur Titip ke Meja Titipan');
+    }
     if (source.isPaid || source.isVoided) {
       throw Exception('Order asal tidak aktif');
     }
@@ -1697,11 +1759,19 @@ class OrderRepository {
 
   static const String holdingTableLabel = 'Titipan';
 
+  /// Batas maksimum umur item di Meja Titipan agar makanan tidak mengendap
+  /// lintas hari lalu dijual ulang (lewat batas wajib di-Void waste).
+  static const Duration maxHoldingAge = Duration(hours: 12);
+
+  static const String _holdingOrderDeniedMsg =
+      'Meja Titipan tidak bisa diproses langsung — tarik item ke meja tamu aktif terlebih dahulu';
+
   /// Order "Meja Titipan" yang aktif (is_holding=1, belum bayar). Dibuat bila
   /// belum ada — order KOSONG (tanpa item → tak memicu cetak dapur). Persisten:
   /// tetap terbuka walau kosong, dipakai ulang untuk titipan berikutnya.
-  Future<Order> _getOrCreateHoldingOrder() async {
-    final existing = await _db.query(
+  Future<Order> _getOrCreateHoldingOrder({DatabaseExecutor? executor}) async {
+    final db = executor ?? await _db.database;
+    final existing = await db.query(
       'orders',
       where:
           "is_holding = 1 AND payment_status != 'paid' AND voided_at IS NULL",
@@ -1724,16 +1794,12 @@ class OrderRepository {
       createdAt: now,
       updatedAt: now,
     );
-    final db = await _db.database;
     await db.insert('orders', order.toMap());
     return order;
   }
 
-  /// Titipkan item terpilih ke Meja Titipan (parked check). Otorisasi manajer
-  /// dilakukan di UI. Item DIPINDAH (re-parent) → status masak terjaga, tak
-  /// cetak dapur ulang. Meja asal dibebaskan bila jadi kosong.
-  /// Audit aksi Titipan (park/pull) ke cloud — juga tersimpan lokal di
-  /// sync_queue sampai terkirim. entityType 'order_item_titipan'.
+  /// Audit aksi Titipan (park/pull) ke cloud — ditulis atomik di dalam
+  /// transaksi mutasi item (executor: txn) agar tidak pernah hilang jejak.
   Future<void> _enqueueTitipanAudit({
     required String action, // 'park' (dititip) | 'pull' (ditarik)
     required OrderItem item,
@@ -1741,44 +1807,48 @@ class OrderRepository {
     required String targetTable,
     required String by,
     required DateTime at,
+    String reason = '',
+    DatabaseExecutor? executor,
   }) async {
-    try {
-      // Audit mencatat aksi, bukan hanya snapshot item. Dua aksi pada item
-      // yang sama saat offline harus memiliki entri outbox berbeda.
-      final eventId = Ulid.generate();
-      await _sync.enqueue(
-        entityType: 'order_item_titipan',
-        entityId: eventId,
-        operation: 'create',
-        payload: {
-          'event_id': eventId,
-          'local_id': item.id,
-          'action': action,
-          'product_name': item.productName,
-          'menu_kind': item.menuKind,
-          'qty': item.qty,
-          'price': item.price,
-          'subtotal': item.subtotal,
-          'category_id': item.categoryId,
-          'source_table': sourceTable,
-          'target_table': targetTable,
-          'by': by, // authorizer (park) / kasir (pull)
-          'at': _isoUtc(at),
-        },
-      );
-    } catch (e) {
-      debugPrint('enqueueTitipanAudit error: $e');
-    }
+    // Audit mencatat aksi, bukan hanya snapshot item. Dua aksi pada item
+    // yang sama saat offline harus memiliki entri outbox berbeda.
+    final eventId = Ulid.generate();
+    await _sync.enqueue(
+      entityType: 'order_item_titipan',
+      entityId: eventId,
+      operation: 'create',
+      executor: executor,
+      payload: {
+        'event_id': eventId,
+        'local_id': item.id,
+        'action': action,
+        'product_name': item.productName,
+        'menu_kind': item.menuKind,
+        'qty': item.qty,
+        'price': item.price,
+        'subtotal': item.subtotal,
+        'category_id': item.categoryId,
+        'source_table': sourceTable,
+        'target_table': targetTable,
+        'by': by, // authorizer (park) / kasir (pull)
+        'reason': reason,
+        'at': _isoUtc(at),
+      },
+    );
   }
 
   /// Pindahkan [qty] unit item [itemId] ke order aktif [targetOrderId] (meja
   /// lain). [qty] null/penuh → seluruh baris; sebagian → split baris dulu.
-  /// Guard order asal untuk pindah/titip item — dipanggil SEBELUM _splitLine
+  /// Guard order asal untuk pindah item — dipanggil SEBELUM _splitLine
   /// agar operasi yang bakal ditolak tidak meninggalkan baris item terpecah.
   /// Aturan sama dengan guard di transferItemsToOrder.
   Future<void> _ensureTransferableSource(String sourceOrderId) async {
     final source = await getOrderById(sourceOrderId);
     if (source == null) throw Exception('Order tidak ditemukan');
+    if (source.isHolding == 1) {
+      throw Exception(
+          'Item di Meja Titipan wajib ditarik lewat fitur Tarik dari Titipan');
+    }
     if (source.isPaid || source.isVoided) {
       throw Exception('Order asal tidak aktif');
     }
@@ -1796,6 +1866,12 @@ class OrderRepository {
   }) async {
     final orig = await _getOrderItem(itemId);
     if (orig == null) throw Exception('Item tidak ditemukan');
+    final target = await getOrderById(targetOrderId);
+    if (target == null) throw Exception('Order tujuan tidak ditemukan');
+    if (target.isHolding == 1) {
+      throw Exception(
+          'Menitipkan item wajib lewat fitur Titip ke Meja Titipan');
+    }
     // Cek guard order asal SEBELUM _splitLine: split terlanjur tersimpan
     // permanen walau transfer kemudian ditolak (baris item terpecah dua).
     await _ensureTransferableSource(orig.orderId);
@@ -1808,37 +1884,97 @@ class OrderRepository {
   }
 
   /// Titipkan [qty] unit item [itemId] ke Meja Titipan. Otorisasi manajer di UI.
-  /// [qty] null/penuh → seluruh baris; sebagian → split. Tanpa cetak dapur
-  /// ulang; meja asal dibebaskan bila jadi kosong.
+  /// [qty] null/penuh → seluruh baris; sebagian → split. Split + re-parent +
+  /// audit outbox berjalan dalam SATU transaksi SQLite atomik.
   Future<void> parkItem({
     required String itemId,
     int? qty,
     String movedBy = '',
+    String reason = '',
   }) async {
-    final holding = await _getOrCreateHoldingOrder();
-    final orig = await _getOrderItem(itemId);
-    if (orig == null) throw Exception('Item tidak ditemukan');
-    final srcOrder = await getOrderById(orig.orderId);
-    final srcTable = srcOrder?.tableNumber ?? '-';
-    // Cek guard order asal SEBELUM _splitLine (split permanen walau ditolak).
-    await _ensureTransferableSource(orig.orderId);
-    final moveId = await _splitLine(itemId, qty ?? orig.qty);
-    await transferItemsToOrder(
-      itemIds: [moveId],
-      targetOrderId: holding.id,
-      movedBy: movedBy,
-    );
-    final moved = await _getOrderItem(moveId);
-    if (moved != null) {
+    final db = await _db.database;
+    final now = DateTime.now();
+    late final String sourceOrderId;
+    late final String holdingId;
+    var sourceEmpty = false;
+
+    await db.transaction((txn) async {
+      final holding = await _getOrCreateHoldingOrder(executor: txn);
+      holdingId = holding.id;
+
+      final itemRows =
+          await txn.query('order_items', where: 'id = ?', whereArgs: [itemId]);
+      if (itemRows.isEmpty) throw Exception('Item tidak ditemukan');
+      final orig = OrderItem.fromMap(itemRows.first);
+      sourceOrderId = orig.orderId;
+
+      final srcRows = await txn
+          .query('orders', where: 'id = ?', whereArgs: [sourceOrderId]);
+      if (srcRows.isEmpty) throw Exception('Order tidak ditemukan');
+      final srcOrder = Order.fromMap(srcRows.first);
+      if (srcOrder.isHolding == 1) {
+        throw Exception('Item sudah berada di Meja Titipan');
+      }
+      if (srcOrder.isPaid || srcOrder.isVoided) {
+        throw Exception('Order asal tidak aktif');
+      }
+      if (srcOrder.paidAmount > 0) {
+        throw Exception(
+            'Order asal sudah ada pembayaran sebagian, tidak bisa dititip');
+      }
+
+      final moved = await _splitLineTx(txn, orig, qty ?? orig.qty, now);
+
+      await txn.update(
+        'order_items',
+        {'order_id': holdingId, 'updated_at': now.toIso8601String()},
+        where: 'id = ? AND order_id = ?',
+        whereArgs: [moved.id, sourceOrderId],
+      );
+
+      final cntRows = await txn.rawQuery(
+        'SELECT COUNT(*) AS c FROM order_items WHERE order_id = ?',
+        [sourceOrderId],
+      );
+      sourceEmpty = ((cntRows.first['c'] as int?) ?? 0) == 0;
+
+      if (sourceEmpty) {
+        await txn.update(
+          'orders',
+          {
+            'total_amount': 0,
+            'basket_size': 0,
+            'is_merged': 1,
+            'merged_from': holdingId,
+            'payment_status': 'paid',
+            'order_status': 'served',
+            'updated_at': now.toIso8601String(),
+          },
+          where: 'id = ?',
+          whereArgs: [sourceOrderId],
+        );
+        await txn.update('tables',
+            {'status': 'available', 'updated_at': now.toIso8601String()},
+            where: 'table_number = ?', whereArgs: [srcOrder.tableNumber]);
+      }
+
       await _enqueueTitipanAudit(
         action: 'park',
         item: moved,
-        sourceTable: srcTable,
+        sourceTable: srcOrder.tableNumber,
         targetTable: holding.tableNumber,
         by: movedBy,
-        at: DateTime.now(),
+        reason: reason.trim(),
+        at: now,
+        executor: txn,
       );
-    }
+    });
+
+    if (!sourceEmpty) await _reapplyAutoChargesAndRecalc(sourceOrderId);
+    await _reapplyAutoChargesAndRecalc(holdingId);
+    await _enqueueOrder(sourceOrderId, 'upsert');
+    await _enqueueOrder(holdingId, 'upsert');
+    notifyDataChanged('order_updated');
   }
 
   /// Item yang sedang dititip (di Meja Titipan). Kosong bila belum ada.
@@ -1856,50 +1992,65 @@ class OrderRepository {
 
   /// Tarik [qty] unit item titipan [itemId] ke order tamu [targetOrderId] —
   /// tanpa cetak dapur ulang. [qty] null/penuh → seluruh baris; sebagian →
-  /// split. Order titipan TETAP terbuka walau kosong.
+  /// split. Split + re-parent + audit outbox berjalan dalam SATU transaksi
+  /// atomik. Item lebih dari [maxHoldingAge] ditolak (wajib Void waste).
   Future<void> pullHeldItem({
     required String itemId,
     int? qty,
     required String targetOrderId,
     String movedBy = '',
   }) async {
-    final target = await getOrderById(targetOrderId);
-    if (target == null) throw Exception('Order tujuan tidak ditemukan');
-    if (target.isPaid || target.isVoided) {
-      throw Exception('Order tujuan tidak aktif');
-    }
-    final orig = await _getOrderItem(itemId);
-    if (orig == null) throw Exception('Item titipan tidak ditemukan');
-    final holdingId = orig.orderId;
-    final holdingOrder = await getOrderById(holdingId);
-    if (holdingOrder == null || holdingOrder.isHolding != 1) {
-      throw Exception('Item bukan dari Meja Titipan');
-    }
-    final moveId =
-        await _splitLine(itemId, qty ?? orig.qty); // split dlm titipan
-
     final db = await _db.database;
     final now = DateTime.now();
+    late final String holdingId;
+
     await db.transaction((txn) async {
+      final targetRows = await txn
+          .query('orders', where: 'id = ?', whereArgs: [targetOrderId]);
+      if (targetRows.isEmpty) {
+        throw Exception('Order tujuan tidak ditemukan');
+      }
+      final target = Order.fromMap(targetRows.first);
+      if (target.isHolding == 1) {
+        throw Exception(
+            'Tujuan tarik titipan harus meja tamu aktif, bukan Meja Titipan');
+      }
+      if (target.isPaid || target.isVoided) {
+        throw Exception('Order tujuan tidak aktif');
+      }
+
+      final itemRows =
+          await txn.query('order_items', where: 'id = ?', whereArgs: [itemId]);
+      if (itemRows.isEmpty) {
+        throw Exception('Item titipan tidak ditemukan');
+      }
+      final orig = OrderItem.fromMap(itemRows.first);
+      holdingId = orig.orderId;
+
+      final holdRows =
+          await txn.query('orders', where: 'id = ?', whereArgs: [holdingId]);
+      if (holdRows.isEmpty || Order.fromMap(holdRows.first).isHolding != 1) {
+        throw Exception('Item bukan dari Meja Titipan');
+      }
+
+      if (now.difference(orig.updatedAt) > maxHoldingAge) {
+        throw Exception(
+          'Item titipan sudah melewati ${maxHoldingAge.inHours} jam dan tidak boleh dijual ulang — wajib di-Void (waste) dengan PIN Manager',
+        );
+      }
+
+      final pulled = await _splitLineTx(txn, orig, qty ?? orig.qty, now);
+
       await txn.update(
         'order_items',
         {'order_id': targetOrderId, 'updated_at': now.toIso8601String()},
         where: 'id = ?',
-        whereArgs: [moveId],
+        whereArgs: [pulled.id],
       );
       await txn.update(
           'tables', {'status': 'occupied', 'updated_at': now.toIso8601String()},
           where: 'table_number = ?', whereArgs: [target.tableNumber]);
-    });
 
-    // Recalc: order titipan (tetap terbuka) + order tujuan.
-    await _reapplyAutoChargesAndRecalc(holdingId);
-    await _reapplyAutoChargesAndRecalc(targetOrderId);
-    await _enqueueOrder(holdingId, 'upsert');
-    await _enqueueOrder(targetOrderId, 'upsert');
-
-    final pulled = await _getOrderItem(moveId);
-    if (pulled != null) {
       await _enqueueTitipanAudit(
         action: 'pull',
         item: pulled,
@@ -1907,8 +2058,16 @@ class OrderRepository {
         targetTable: target.tableNumber,
         by: movedBy,
         at: now,
+        executor: txn,
       );
-    }
+    });
+
+    // Recalc: order titipan (tetap terbuka) + order tujuan.
+    await _reapplyAutoChargesAndRecalc(holdingId);
+    await _reapplyAutoChargesAndRecalc(targetOrderId);
+    await _enqueueOrder(holdingId, 'upsert');
+    await _enqueueOrder(targetOrderId, 'upsert');
+    notifyDataChanged('order_updated');
   }
 
   // ==================== ACTIVE ORDERS WITH ITEMS (optimized) ====================
@@ -1948,10 +2107,10 @@ class OrderRepository {
     List<Object?>? whereArgs;
 
     if (statusFilter != null) {
-      where = 'payment_status = ? AND voided_at IS NULL';
+      where = 'payment_status = ? AND voided_at IS NULL AND is_holding = 0';
       whereArgs = [statusFilter];
     } else {
-      where = 'voided_at IS NULL';
+      where = 'voided_at IS NULL AND is_holding = 0';
       whereArgs = null;
     }
 

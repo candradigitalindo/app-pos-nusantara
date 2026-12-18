@@ -318,11 +318,17 @@ class ReceiptBuilder {
         (report['compliment_total'] as num?)?.toDouble() ?? 0;
     final voidCount = (report['void_count'] as num?)?.toInt() ?? 0;
     final voidTotal = (report['void_total'] as num?)?.toDouble() ?? 0;
+    final voidItemCount = (report['void_item_count'] as num?)?.toInt() ?? 0;
+    final voidItemTotal = (report['void_item_total'] as num?)?.toDouble() ?? 0;
+    final heldVoidCount = (report['held_void_count'] as num?)?.toInt() ?? 0;
+    final heldVoidTotal = (report['held_void_total'] as num?)?.toDouble() ?? 0;
     final heldCount = (report['held_count'] as num?)?.toInt() ?? 0;
     final heldTotal = (report['held_total'] as num?)?.toDouble() ?? 0;
     if (discountCount > 0 ||
         complimentCount > 0 ||
         voidCount > 0 ||
+        voidItemCount > 0 ||
+        heldVoidCount > 0 ||
         heldCount > 0) {
       buf.addAll(_Esc.boldOn());
       buf.addAll(_Esc.line('DISKON / KOMPLIMEN / VOID / TITIPAN'));
@@ -333,6 +339,14 @@ class ReceiptBuilder {
           'Kompliment ($complimentCount)', _formatAmount(complimentTotal))));
       buf.addAll(_Esc
           .line(_rightAlign('Void ($voidCount)', _formatAmount(voidTotal))));
+      if (voidItemCount > 0) {
+        buf.addAll(_Esc.line(_rightAlign(
+            'Void Item ($voidItemCount)', _formatAmount(voidItemTotal))));
+      }
+      if (heldVoidCount > 0) {
+        buf.addAll(_Esc.line(_rightAlign(
+            'Void Titipan ($heldVoidCount)', _formatAmount(heldVoidTotal))));
+      }
       if (heldCount > 0) {
         buf.addAll(_Esc.line(_rightAlign(
             'Titipan blm terjual ($heldCount)', _formatAmount(heldTotal))));

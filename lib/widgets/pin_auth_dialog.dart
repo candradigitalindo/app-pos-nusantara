@@ -25,6 +25,7 @@ Future<PinAuthResult?> showPinAuthDialog(
   IconData icon = Icons.verified_user_rounded,
   Map<String, String> details = const {},
   bool askReason = true,
+  bool requireReason = false,
   String reasonHint = 'Contoh: salah input, refund pelanggan',
 }) {
   return showAppModal<PinAuthResult>(
@@ -39,6 +40,7 @@ Future<PinAuthResult?> showPinAuthDialog(
       actionColor: actionColor,
       details: details,
       askReason: askReason,
+      requireReason: requireReason,
       reasonHint: reasonHint,
     ),
   );
@@ -49,6 +51,7 @@ class _PinAuthBody extends StatefulWidget {
   final Color actionColor;
   final Map<String, String> details;
   final bool askReason;
+  final bool requireReason;
   final String reasonHint;
 
   const _PinAuthBody({
@@ -56,6 +59,7 @@ class _PinAuthBody extends StatefulWidget {
     required this.actionColor,
     required this.details,
     required this.askReason,
+    required this.requireReason,
     required this.reasonHint,
   });
 
@@ -67,6 +71,7 @@ class _PinAuthBodyState extends State<_PinAuthBody> {
   final _pinCtrl = TextEditingController();
   final _reasonCtrl = TextEditingController();
   bool _pinEmpty = false;
+  bool _reasonEmpty = false;
 
   @override
   void dispose() {
@@ -77,11 +82,18 @@ class _PinAuthBodyState extends State<_PinAuthBody> {
 
   void _submit() {
     final pin = _pinCtrl.text.trim();
-    if (pin.isEmpty) {
-      setState(() => _pinEmpty = true);
+    final reason = _reasonCtrl.text.trim();
+    final missingPin = pin.isEmpty;
+    final missingReason =
+        widget.askReason && widget.requireReason && reason.isEmpty;
+    if (missingPin || missingReason) {
+      setState(() {
+        _pinEmpty = missingPin;
+        _reasonEmpty = missingReason;
+      });
       return;
     }
-    Navigator.pop(context, PinAuthResult(pin: pin, reason: _reasonCtrl.text.trim()));
+    Navigator.pop(context, PinAuthResult(pin: pin, reason: reason));
   }
 
   @override
@@ -145,7 +157,7 @@ class _PinAuthBodyState extends State<_PinAuthBody> {
         ),
         const SizedBox(height: AppSpacing.xs),
         Text(
-          'PIN yang berlaku: akun Admin / Manager / SVP, atau PIN void outlet.',
+          'PIN yang berlaku: akun aktif Admin / Manager / SVP.',
           style: AppType.caption.copyWith(color: AppColors.textTertiary),
         ),
 
@@ -154,10 +166,14 @@ class _PinAuthBodyState extends State<_PinAuthBody> {
           TextField(
             controller: _reasonCtrl,
             textInputAction: TextInputAction.done,
+            onChanged: (_) {
+              if (_reasonEmpty) setState(() => _reasonEmpty = false);
+            },
             onSubmitted: (_) => _submit(),
             decoration: InputDecoration(
-              labelText: 'Alasan (opsional)',
+              labelText: widget.requireReason ? 'Alasan (wajib)' : 'Alasan (opsional)',
               hintText: widget.reasonHint,
+              errorText: _reasonEmpty ? 'Alasan wajib diisi' : null,
               prefixIcon: const Icon(Icons.notes_rounded),
             ),
           ),

@@ -571,18 +571,36 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
                 setS(() => errorText = 'Persentase tidak boleh > 100');
                 return;
               }
-              final ok = await _controller.applyDiscountToCurrentOrder(
+              final auth = await showPinAuthDialog(
+                ctx,
+                title: 'Otorisasi Diskon',
+                actionLabel: 'Terapkan Diskon',
+                actionColor: AppColors.moduleProduk,
+                icon: Icons.local_offer_outlined,
+                askReason: false,
+                details: {
+                  'Meja': order.tableNumber,
+                  'Subtotal': CurrencyHelper.format(subtotal),
+                  'Diskon': '- ${CurrencyHelper.format(discount)}',
+                  'Total Baru': CurrencyHelper.format(newTotal),
+                },
+              );
+              if (auth == null || !ctx.mounted) return;
+              final res = await _controller.applyDiscountToCurrentOrder(
                 chargeType: isPercent ? 'percentage' : 'fixed',
                 value: v,
+                pin: auth.pin,
                 note: noteCtrl.text.trim(),
               );
               if (!ctx.mounted) return;
-              if (ok) {
+              if (res == 'ok') {
                 Navigator.pop(ctx);
                 if (!mounted) return;
                 showAppSnack(context,
                     'Diskon ${CurrencyHelper.format(discount)} diterapkan',
                     icon: Icons.local_offer_outlined);
+              } else if (res == 'invalid_pin') {
+                setS(() => errorText = 'PIN Manager / SVP salah atau tidak berwenang');
               } else {
                 setS(() => errorText = _controller.state.errorMessage ??
                     'Gagal menerapkan diskon');
@@ -839,15 +857,16 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
       title: 'Titip Item',
       actionLabel: 'Titip Item',
       icon: Icons.inventory_2_outlined,
+      requireReason: true,
       details: {
         'Item': '${n}x ${item.productName}',
         'Harga': CurrencyHelper.format(item.price * n),
       },
-      reasonHint: 'Contoh: tamu batal, salah antar',
+      reasonHint: 'Wajib diisi, mis. tamu batal, salah antar',
     );
     if (auth == null || !mounted) return;
-    final res =
-        await _controller.parkItem(itemId: item.id, pin: auth.pin, qty: n);
+    final res = await _controller.parkItem(
+        itemId: item.id, pin: auth.pin, qty: n, reason: auth.reason);
     if (!mounted) return;
     final msg = res == 'ok'
         ? 'Item dititip ke Meja Titipan'
@@ -923,12 +942,13 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
                             const SizedBox(height: 8),
                         itemBuilder: (_, i) {
                           final it = held[i];
-                          final stale = DateTime.now()
-                                  .difference(it.updatedAt)
-                                  .inHours >=
-                              4;
+                          final age = DateTime.now().difference(it.updatedAt);
+                          final expired = age > const Duration(hours: 12);
+                          final stale = age.inHours >= 4;
                           return Material(
-                            color: AppColors.surfaceMuted,
+                            color: expired
+                                ? AppColors.soft(AppColors.danger, 0.08)
+                                : AppColors.surfaceMuted,
                             borderRadius: BorderRadius.circular(12),
                             child: Row(
                               children: [
@@ -936,6 +956,14 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
                                   child: InkWell(
                                     borderRadius: BorderRadius.circular(12),
                                     onTap: () async {
+                                      if (expired) {
+                                        showAppSnack(
+                                          context,
+                                          'Item sudah >12 jam di Titipan — tidak boleh dijual ulang, wajib Void (waste) dengan PIN Manager.',
+                                          isError: true,
+                                        );
+                                        return;
+                                      }
                                       final n = await _askUnitQty(it.qty,
                                           title: 'Tarik berapa unit?');
                                       if (n == null || !mounted) return;
@@ -977,13 +1005,20 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
                                                     : AppColors.textTertiary),
                                             const SizedBox(width: 4),
                                             Text(
-                                                'dititip ${ageStr(it.updatedAt)} lalu',
+                                                expired
+                                                    ? 'kedaluwarsa (${ageStr(it.updatedAt)}) · wajib Void'
+                                                    : 'dititip ${ageStr(it.updatedAt)} lalu',
                                                 style: TextStyle(
                                                     fontSize: 11,
-                                                    color: stale
-                                                        ? AppColors.warning
-                                                        : AppColors
-                                                            .textTertiary)),
+                                                    fontWeight: expired
+                                                        ? FontWeight.w700
+                                                        : FontWeight.normal,
+                                                    color: expired
+                                                        ? AppColors.danger
+                                                        : (stale
+                                                            ? AppColors.warning
+                                                            : AppColors
+                                                                .textTertiary))),
                                             const SizedBox(width: 8),
                                             Text(
                                                 CurrencyHelper.format(
@@ -1013,13 +1048,14 @@ mixin CashierOrderActions<T extends StatefulWidget> on State<T> {
                                       title: 'Void Titipan',
                                       actionLabel: 'Void (Waste)',
                                       icon: Icons.delete_outline,
+                                      requireReason: true,
                                       details: {
                                         'Item': '${n}x ${it.productName}',
                                         'Harga': CurrencyHelper.format(
                                             it.price * n),
                                       },
                                       reasonHint:
-                                          'Contoh: sudah tidak layak, kadaluarsa',
+                                          'Wajib diisi, mis. tidak terjual / basi',
                                     );
                                     if (auth == null || !mounted) return;
                                     final res = await _controller.voidHeldItem(

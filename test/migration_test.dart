@@ -48,12 +48,12 @@ void main() {
     await testDirectory.delete(recursive: true);
   });
 
-  test('versi skema naik ke 18', () async {
+  test('versi skema naik ke 19', () async {
     final versi = (await db.rawQuery('PRAGMA user_version')).first.values.first;
-    expect(versi, 18);
+    expect(versi, 19);
   });
 
-  test('migrasi v17 melengkapi outbox & shift walau tabelnya belum ada',
+  test('migrasi v17-v19 melengkapi outbox, shift, kas keluar & audit void item',
       () async {
     Future<Set<Object?>> columns(String table) async =>
         (await db.rawQuery('PRAGMA table_info($table)'))
@@ -63,6 +63,9 @@ void main() {
     expect(await columns('cashier_shifts'), contains('closing_report'));
     // v18: kas keluar Bayar Pengadaan membawa id tugas cloud.
     expect(await columns('cashier_cash_movements'), contains('cash_payout_id'));
+    // v19: audit lokal void item & waste Meja Titipan untuk laporan tutup kasir.
+    expect(await columns('order_item_voids'),
+        containsAll(['id', 'is_holding', 'voided_by', 'void_reason', 'voided_at']));
   });
 
   test('migrasi v16 menjaga data dan jenis item historis tetap tidak diketahui',

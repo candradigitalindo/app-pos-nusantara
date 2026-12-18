@@ -151,15 +151,9 @@ class TransactionsController extends ChangeNotifier {
   Future<String?> authorize(String pin) => _authorizer(pin);
 
   Future<String?> _authorizer(String pin) async {
-    final stored = await _outletService.getVoidPin();
-    if (pin == stored) {
-      final user = await _authService.currentUserFromSession();
-      return (user?.fullName.isNotEmpty ?? false)
-          ? user!.fullName
-          : (user?.username ?? 'Kasir');
-    }
+    if (pin.trim().isEmpty) return null;
     try {
-      final user = await _authService.loginByPin(pin);
+      final user = await _authService.loginByPin(pin.trim());
       if (AuthService.voidAuthorizedRoles.contains(user.role)) {
         return user.fullName.isNotEmpty ? user.fullName : user.username;
       }

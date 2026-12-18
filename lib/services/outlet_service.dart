@@ -104,13 +104,9 @@ class OutletService {
     await prefs.setInt(_keyRetentionDays, days);
   }
 
-  static const _keyVoidPin = 'manager_void_pin';
-
-  /// PIN manager untuk otorisasi void order. Default '1234'.
-  Future<String> getVoidPin() async {
-    final prefs = await _prefs;
-    return prefs.getString(_keyVoidPin) ?? '1234';
-  }
+  // Catatan keamanan: jalur PIN void bersama (default '1234') dihapus;
+  // seluruh otorisasi aksi sensitif wajib menggunakan akun aktif ber-role
+  // admin / manager / svp lewat AuthService.loginByPin().
 }
 
 class OutletInfo {

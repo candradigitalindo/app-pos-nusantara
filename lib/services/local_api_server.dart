@@ -16,6 +16,7 @@ import '../repositories/product_repository.dart';
 import '../repositories/table_repository.dart';
 import '../utils/ulid.dart';
 import 'app_events.dart';
+import 'auth_service.dart';
 import 'product_photo_cache.dart';
 
 /// HTTP + WebSocket server yang berjalan di Main POS.
@@ -503,9 +504,37 @@ class LocalApiServer {
     }
   }
 
-  // ── POST /api/order-items/<itemId>/void {qty?, voided_by, reason} ──────────
-  // Void item terkirim (per-unit). Otorisasi manajer diverifikasi di station
-  // via /api/auth sebelum memanggil ini.
+  /// Verifikasi PIN akun aktif Admin / Manager / SVP langsung di DB perangkat
+  /// utama — klien station tidak boleh memalsukan nama otorisator tanpa PIN sah.
+  Future<String?> _authorizeManagerPin(String? pin) async {
+    final trimmed = pin?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final db = await AppDatabase.instance.database;
+    final users = await db.query('users', where: 'is_active = 1');
+    final pinHash = sha256.convert(utf8.encode(trimmed)).toString();
+    for (final u in users) {
+      if ((u['password_hash'] as String? ?? '') == pinHash) {
+        final role = (u['role'] as String?) ?? '';
+        if (AuthService.voidAuthorizedRoles.contains(role)) {
+          final fullName = (u['full_name'] as String?) ?? '';
+          return fullName.isNotEmpty
+              ? fullName
+              : ((u['username'] as String?) ?? 'Manager');
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  Response _forbidden(String msg) => Response(
+        403,
+        body: jsonEncode({'success': false, 'error': msg}),
+        headers: _jsonHeader,
+      );
+
+  // ── POST /api/order-items/<itemId>/void {qty?, pin, reason} ────────────────
+  // Void item terkirim (per-unit) — PIN Manager/SVP/Admin diverifikasi server-side.
   Future<Response> _voidItem(Request req, String itemId) async {
     Map<String, dynamic> body;
     try {
@@ -513,11 +542,17 @@ class LocalApiServer {
     } catch (_) {
       return _badRequest('Body JSON tidak valid');
     }
+    final authorizer = await _authorizeManagerPin(body['pin'] as String?);
+    if (authorizer == null) {
+      return _forbidden('PIN Manager / SVP / Admin tidak valid');
+    }
     try {
       await _orderRepo.voidOrderItem(
         itemId: itemId,
-        voidedBy: body['voided_by'] as String? ?? '',
-        reason: body['reason'] as String? ?? 'Void (station)',
+        voidedBy: authorizer,
+        reason: (body['reason'] as String?)?.trim().isNotEmpty == true
+            ? (body['reason'] as String).trim()
+            : 'Void (station)',
         qty: _asInt(body['qty']),
       );
       broadcast('order_items_added', {'item_id': itemId});
@@ -527,8 +562,8 @@ class LocalApiServer {
     }
   }
 
-  // ── POST /api/order-items/<itemId>/park {qty?, by} ────────────────────────
-  // Titipkan item ke Meja Titipan (per-unit).
+  // ── POST /api/order-items/<itemId>/park {qty?, pin, reason?} ───────────────
+  // Titipkan item ke Meja Titipan (per-unit) — PIN Manager/SVP/Admin server-side.
   Future<Response> _parkItem(Request req, String itemId) async {
     Map<String, dynamic> body;
     try {
@@ -536,11 +571,16 @@ class LocalApiServer {
     } catch (_) {
       return _badRequest('Body JSON tidak valid');
     }
+    final authorizer = await _authorizeManagerPin(body['pin'] as String?);
+    if (authorizer == null) {
+      return _forbidden('PIN Manager / SVP / Admin tidak valid');
+    }
     try {
       await _orderRepo.parkItem(
         itemId: itemId,
         qty: _asInt(body['qty']),
-        movedBy: body['by'] as String? ?? '',
+        movedBy: authorizer,
+        reason: (body['reason'] as String?)?.trim() ?? '',
       );
       broadcast('order_items_added', {'item_id': itemId});
       return _ok({'success': true});
@@ -844,7 +884,7 @@ class LocalApiServer {
     }
   }
 
-  /// POST /api/orders/<id>/discount {charge_type, value, note}
+  /// POST /api/orders/<id>/discount {charge_type, value, pin, note}
   Future<Response> _discountOrder(Request req, String id) async {
     Map<String, dynamic> body;
     try {
@@ -857,12 +897,20 @@ class LocalApiServer {
     if (type == null || value == null) {
       return _badRequest('charge_type & value wajib');
     }
+    final authorizer = await _authorizeManagerPin(body['pin'] as String?);
+    if (authorizer == null) {
+      return _forbidden('PIN Manager / SVP / Admin tidak valid');
+    }
+    final rawNote = ((body['note'] as String?) ?? '').trim();
+    final auditNote = rawNote.isEmpty
+        ? 'Otorisasi: $authorizer'
+        : '[Otorisasi: $authorizer] $rawNote';
     try {
       await _orderRepo.applyDiscount(
         orderId: id,
         chargeType: type,
         value: value,
-        note: (body['note'] as String?) ?? '',
+        note: auditNote,
       );
       broadcast('order_updated', {'order_id': id});
       return _ok({'ok': true});
@@ -871,8 +919,8 @@ class LocalApiServer {
     }
   }
 
-  /// POST /api/orders/<id>/compliment {compliment_by, reason, created_by}
-  /// Gratiskan seluruh order (paritas tombol Kompliment kasir utama).
+  /// POST /api/orders/<id>/compliment {pin, reason, created_by}
+  /// Gratiskan seluruh order (paritas tombol Kompliment kasir utama) — PIN server-side.
   Future<Response> _complimentOrder(Request req, String id) async {
     Map<String, dynamic> body;
     try {
@@ -880,12 +928,14 @@ class LocalApiServer {
     } catch (_) {
       return _badRequest('Body JSON tidak valid');
     }
-    final by = body['compliment_by'] as String?;
-    if (by == null || by.isEmpty) return _badRequest('compliment_by wajib');
+    final authorizer = await _authorizeManagerPin(body['pin'] as String?);
+    if (authorizer == null) {
+      return _forbidden('PIN Manager / SVP / Admin tidak valid');
+    }
     try {
       await _orderRepo.complimentOrder(
         orderId: id,
-        complimentBy: by,
+        complimentBy: authorizer,
         reason: (body['reason'] as String?) ?? '',
         createdBy: body['created_by'] as String?,
       );

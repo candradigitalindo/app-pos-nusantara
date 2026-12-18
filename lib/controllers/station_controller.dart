@@ -187,15 +187,21 @@ class StationController extends ChangeNotifier {
   Future<bool> voidDetailItem(
       {required String itemId,
       int? qty,
+      required String pin,
       required String by,
       String reason = ''}) {
-    return _itemOp(
-        () => _api.voidItem(itemId, qty: qty, voidedBy: by, reason: reason));
+    return _itemOp(() => _api.voidItem(itemId,
+        qty: qty, pin: pin, voidedBy: by, reason: reason));
   }
 
   Future<bool> parkDetailItem(
-      {required String itemId, int? qty, required String by}) {
-    return _itemOp(() => _api.parkItem(itemId, qty: qty, by: by));
+      {required String itemId,
+      int? qty,
+      required String pin,
+      required String by,
+      String reason = ''}) {
+    return _itemOp(() =>
+        _api.parkItem(itemId, qty: qty, pin: pin, by: by, reason: reason));
   }
 
   Future<bool> moveDetailItem(
