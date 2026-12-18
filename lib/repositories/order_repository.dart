@@ -6,6 +6,8 @@ import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 import '../database/database.dart';
 import '../services/app_events.dart';
 import '../models/models.dart';
+import '../services/outlet_service.dart';
+import '../services/print_options_service.dart';
 import '../services/print_queue_service.dart';
 import '../services/printer_service.dart';
 import '../services/receipt_builder.dart';
@@ -170,6 +172,17 @@ class OrderRepository {
     final db = await _db.database;
     final now = DateTime.now();
     final refundMovementId = Ulid.generate();
+    final voidedItems = await getOrderItems(orderId);
+    final payRows = await db.rawQuery(
+      'SELECT payment_method, COALESCE(SUM(amount), 0) AS total FROM payments WHERE order_id = ? GROUP BY payment_method',
+      [orderId],
+    );
+    final paymentBreakdown = <String, double>{};
+    for (final r in payRows) {
+      final m = (r['payment_method'] as String?) ?? '';
+      final t = (r['total'] as num?)?.toDouble() ?? 0;
+      if (m.isNotEmpty && t > 0) paymentBreakdown[m] = t;
+    }
 
     // Refund tunai yang berasal dari SHIFT SEBELUMNYA (sudah ditutup & sudah
     // melapor ke cloud): kas fisiknya sudah menjadi bagian dari carry-over /
@@ -256,6 +269,17 @@ class OrderRepository {
     // Sync status order (kini void) ke cloud
     await _enqueueOrder(orderId, 'upsert');
     notifyDataChanged('order_updated');
+
+    // Cetak bukti VOID TRANSAKSI ke printer kasir (durable queue).
+    await _enqueueVoidOrderPrint(
+      order: order,
+      items: voidedItems,
+      paymentBreakdown: paymentBreakdown,
+      voidedBy: voidedBy,
+      reason: reason,
+      voidedAt: now,
+      crossShiftCashRefund: crossShiftCashRefund,
+    );
   }
 
   /// Order reservasi yang belum dibatalkan, termasuk yang sudah lunas.
@@ -737,6 +761,9 @@ class OrderRepository {
   }) async {
     final db = await _db.database;
     late final String orderId;
+    late final Order voidedOrder;
+    late final OrderItem voidedItem;
+    late final int voidedQty;
     final now = DateTime.now();
 
     // Mutasi item + log lokal order_item_voids + antrean outbox audit berjalan
@@ -760,6 +787,9 @@ class OrderRepository {
       }
 
       final n = (qty == null || qty >= item.qty || qty < 1) ? item.qty : qty;
+      voidedOrder = order;
+      voidedItem = item;
+      voidedQty = n;
       final eventId = Ulid.generate();
 
       await txn.insert('order_item_voids', {
@@ -805,6 +835,16 @@ class OrderRepository {
     // Kirim status order terbaru (item & total) ke cloud.
     await _enqueueOrder(orderId, 'upsert');
     notifyDataChanged('order_updated');
+
+    // Cetak bukti VOID ITEM / VOID TITIPAN ke printer kasir (+ dapur/bar bila opsi aktif).
+    await _enqueueVoidItemPrints(
+      order: voidedOrder,
+      item: voidedItem,
+      qty: voidedQty,
+      voidedBy: voidedBy,
+      reason: reason,
+      voidedAt: now,
+    );
   }
 
   /// Pisahkan [qty] unit dari baris [item] di dalam transaksi aktif [txn].
@@ -1896,6 +1936,9 @@ class OrderRepository {
     final now = DateTime.now();
     late final String sourceOrderId;
     late final String holdingId;
+    late final OrderItem parkedItem;
+    late final String sourceTableLabel;
+    late final String targetTableLabel;
     var sourceEmpty = false;
 
     await db.transaction((txn) async {
@@ -1958,6 +2001,25 @@ class OrderRepository {
             where: 'table_number = ?', whereArgs: [srcOrder.tableNumber]);
       }
 
+      parkedItem = moved;
+      sourceTableLabel = srcOrder.tableNumber;
+      targetTableLabel = holding.tableNumber;
+
+      await txn.insert('order_item_titipan_logs', {
+        'id': Ulid.generate(),
+        'action': 'park',
+        'item_id': moved.id,
+        'product_name': moved.productName,
+        'qty': moved.qty,
+        'price': moved.price,
+        'subtotal': moved.price * moved.qty,
+        'source_table': srcOrder.tableNumber,
+        'target_table': holding.tableNumber,
+        'performed_by': movedBy,
+        'reason': reason.trim(),
+        'performed_at': now.toIso8601String(),
+      });
+
       await _enqueueTitipanAudit(
         action: 'park',
         item: moved,
@@ -1975,6 +2037,17 @@ class OrderRepository {
     await _enqueueOrder(sourceOrderId, 'upsert');
     await _enqueueOrder(holdingId, 'upsert');
     notifyDataChanged('order_updated');
+
+    // Cetak slip bukti TITIP MEJA ke printer kasir (+ checker bila opsi aktif).
+    await _enqueueTitipanPrint(
+      action: 'park',
+      item: parkedItem,
+      sourceTable: sourceTableLabel,
+      targetTable: targetTableLabel,
+      performedBy: movedBy,
+      reason: reason.trim(),
+      performedAt: now,
+    );
   }
 
   /// Item yang sedang dititip (di Meja Titipan). Kosong bila belum ada.
@@ -2003,6 +2076,8 @@ class OrderRepository {
     final db = await _db.database;
     final now = DateTime.now();
     late final String holdingId;
+    late final OrderItem pulledItem;
+    late final String targetTableLabel;
 
     await db.transaction((txn) async {
       final targetRows = await txn
@@ -2051,6 +2126,24 @@ class OrderRepository {
           'tables', {'status': 'occupied', 'updated_at': now.toIso8601String()},
           where: 'table_number = ?', whereArgs: [target.tableNumber]);
 
+      pulledItem = pulled;
+      targetTableLabel = target.tableNumber;
+
+      await txn.insert('order_item_titipan_logs', {
+        'id': Ulid.generate(),
+        'action': 'pull',
+        'item_id': pulled.id,
+        'product_name': pulled.productName,
+        'qty': pulled.qty,
+        'price': pulled.price,
+        'subtotal': pulled.price * pulled.qty,
+        'source_table': holdingTableLabel,
+        'target_table': target.tableNumber,
+        'performed_by': movedBy,
+        'reason': '',
+        'performed_at': now.toIso8601String(),
+      });
+
       await _enqueueTitipanAudit(
         action: 'pull',
         item: pulled,
@@ -2068,6 +2161,17 @@ class OrderRepository {
     await _enqueueOrder(holdingId, 'upsert');
     await _enqueueOrder(targetOrderId, 'upsert');
     notifyDataChanged('order_updated');
+
+    // Cetak slip bukti AMBIL TITIPAN ke printer kasir (+ checker bila opsi aktif).
+    await _enqueueTitipanPrint(
+      action: 'pull',
+      item: pulledItem,
+      sourceTable: holdingTableLabel,
+      targetTable: targetTableLabel,
+      performedBy: movedBy,
+      reason: '',
+      performedAt: now,
+    );
   }
 
   // ==================== ACTIVE ORDERS WITH ITEMS (optimized) ====================
@@ -2320,6 +2424,267 @@ class OrderRepository {
   /// Routing cetak per-printer: tiap printer mencetak item dari KATEGORI yang
   /// dipilihnya (di Pengaturan Printer). Printer ber-role checker mendapat
   /// salinan SELURUH pesanan. Dipanggil dari semua jalur pembuatan order.
+  Future<String> _safeOutletName() async {
+    try {
+      final info = await OutletService().loadOutlet();
+      if (info.name.trim().isNotEmpty) return info.name.trim();
+    } catch (_) {}
+    return 'POS Resto';
+  }
+
+  PrinterDevice _pickCashierPrinter(List<PrinterDevice> saved) {
+    final cashiers =
+        saved.where((p) => p.hasRole(PrinterRole.cashier)).toList();
+    if (cashiers.isNotEmpty) return cashiers.first;
+    return saved.firstWhere(
+      (p) => !p.hasRole(PrinterRole.checker),
+      orElse: () => saved.first,
+    );
+  }
+
+  Future<void> _enqueueVoidItemPrints({
+    required Order order,
+    required OrderItem item,
+    required int qty,
+    required String voidedBy,
+    required String reason,
+    required DateTime voidedAt,
+  }) async {
+    try {
+      final saved = await _printer.getSavedPrinters();
+      if (saved.isEmpty) {
+        debugPrint('enqueueVoidItemPrints: tidak ada printer tersimpan.');
+        return;
+      }
+      final outletName = await _safeOutletName();
+      final isHolding = order.isHolding == 1;
+      final cashier = _pickCashierPrinter(saved);
+
+      // 1. Bukti audit kasir SELALU dicetak (baik void item biasa maupun waste titipan).
+      final cashierBytes =
+          ReceiptBuilder(paperWidth: cashier.paperCols).buildVoidItemSlip(
+        outletName: outletName,
+        orderId: order.id,
+        tableNumber: order.tableNumber,
+        isHolding: isHolding,
+        productName: item.productName,
+        qty: qty,
+        price: item.price,
+        voidedBy: voidedBy,
+        voidedAt: voidedAt,
+        reason: reason,
+        addons: item.addons,
+        notes: item.notes,
+      );
+      await PrintQueueService.instance.enqueueForPrinter(
+        cashier,
+        bytes: cashierBytes,
+        label: isHolding
+            ? 'VOID TITIPAN: ${item.productName}'
+            : 'VOID ITEM Meja ${order.tableNumber}: ${item.productName}',
+      );
+
+      // 2. Tiket BATAL / VOID ke Dapur / Bar & Checker (hanya item meja tamu,
+      //    dan mengikuti toggle Pengaturan Cetakan).
+      if (isHolding) return;
+      final options = await PrintOptionsService.instance.load();
+      if (!options.printVoidToKitchen) return;
+
+      var routedStation = false;
+      for (final p in saved) {
+        if (p.hasRole(PrinterRole.checker)) {
+          final bytes =
+              ReceiptBuilder(paperWidth: p.paperCols).buildKitchenVoidTicket(
+            orderId: order.id,
+            tableNumber: order.tableNumber,
+            productName: item.productName,
+            qty: qty,
+            voidedBy: voidedBy,
+            voidedAt: voidedAt,
+            printerLabel: 'CHECKER',
+            reason: reason,
+            addons: item.addons,
+            notes: item.notes,
+          );
+          await PrintQueueService.instance.enqueueForPrinter(
+            p,
+            bytes: bytes,
+            label: 'VOID Meja ${order.tableNumber} (CHECKER)',
+          );
+          continue;
+        }
+        if (p.printsCategory(item.categoryId)) {
+          final bytes =
+              ReceiptBuilder(paperWidth: p.paperCols).buildKitchenVoidTicket(
+            orderId: order.id,
+            tableNumber: order.tableNumber,
+            productName: item.productName,
+            qty: qty,
+            voidedBy: voidedBy,
+            voidedAt: voidedAt,
+            printerLabel: p.name.toUpperCase(),
+            reason: reason,
+            addons: item.addons,
+            notes: item.notes,
+          );
+          await PrintQueueService.instance.enqueueForPrinter(
+            p,
+            bytes: bytes,
+            label: 'VOID Meja ${order.tableNumber} (${p.name})',
+          );
+          routedStation = true;
+        }
+      }
+
+      // Fallback: bila tidak ada kategori di-assign, kirim ke printer dapur
+      // terpisah (non-checker & non-cashier) agar tidak menduplikasi kasir.
+      if (!routedStation) {
+        final kitchenFallback = saved
+            .where((p) =>
+                !p.hasRole(PrinterRole.checker) &&
+                p.address != cashier.address)
+            .toList();
+        if (kitchenFallback.isNotEmpty) {
+          final fb = kitchenFallback.first;
+          final bytes =
+              ReceiptBuilder(paperWidth: fb.paperCols).buildKitchenVoidTicket(
+            orderId: order.id,
+            tableNumber: order.tableNumber,
+            productName: item.productName,
+            qty: qty,
+            voidedBy: voidedBy,
+            voidedAt: voidedAt,
+            printerLabel: fb.name.toUpperCase(),
+            reason: reason,
+            addons: item.addons,
+            notes: item.notes,
+          );
+          await PrintQueueService.instance.enqueueForPrinter(
+            fb,
+            bytes: bytes,
+            label: 'VOID Meja ${order.tableNumber} (${fb.name})',
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('enqueueVoidItemPrints error: $e');
+    }
+  }
+
+  Future<void> _enqueueVoidOrderPrint({
+    required Order order,
+    required List<OrderItem> items,
+    required Map<String, double> paymentBreakdown,
+    required String voidedBy,
+    required String reason,
+    required DateTime voidedAt,
+    double crossShiftCashRefund = 0,
+  }) async {
+    try {
+      final saved = await _printer.getSavedPrinters();
+      if (saved.isEmpty) {
+        debugPrint('enqueueVoidOrderPrint: tidak ada printer tersimpan.');
+        return;
+      }
+      final outletName = await _safeOutletName();
+      final cashier = _pickCashierPrinter(saved);
+      final bytes =
+          ReceiptBuilder(paperWidth: cashier.paperCols).buildVoidOrderSlip(
+        outletName: outletName,
+        orderId: order.id,
+        tableNumber: order.tableNumber,
+        totalAmount: order.totalAmount,
+        items: items,
+        paymentBreakdown: paymentBreakdown,
+        voidedBy: voidedBy,
+        voidedAt: voidedAt,
+        reason: reason,
+        crossShiftCashRefund: crossShiftCashRefund,
+      );
+      await PrintQueueService.instance.enqueueForPrinter(
+        cashier,
+        bytes: bytes,
+        label: 'VOID TRANSAKSI Meja ${order.tableNumber}',
+      );
+    } catch (e) {
+      debugPrint('enqueueVoidOrderPrint error: $e');
+    }
+  }
+
+  Future<void> _enqueueTitipanPrint({
+    required String action,
+    required OrderItem item,
+    required String sourceTable,
+    required String targetTable,
+    required String performedBy,
+    required String reason,
+    required DateTime performedAt,
+  }) async {
+    try {
+      final saved = await _printer.getSavedPrinters();
+      if (saved.isEmpty) {
+        debugPrint('enqueueTitipanPrint: tidak ada printer tersimpan.');
+        return;
+      }
+      final outletName = await _safeOutletName();
+      final cashier = _pickCashierPrinter(saved);
+      final titleTag = action == 'park' ? 'TITIP MEJA' : 'AMBIL TITIPAN';
+
+      // 1. Bukti kasir SELALU dicetak.
+      final cashierBytes =
+          ReceiptBuilder(paperWidth: cashier.paperCols).buildTitipanSlip(
+        outletName: outletName,
+        action: action,
+        productName: item.productName,
+        qty: item.qty,
+        price: item.price,
+        sourceTable: sourceTable,
+        targetTable: targetTable,
+        performedBy: performedBy,
+        performedAt: performedAt,
+        reason: reason,
+        addons: item.addons,
+        notes: item.notes,
+      );
+      await PrintQueueService.instance.enqueueForPrinter(
+        cashier,
+        bytes: cashierBytes,
+        label: '$titleTag: ${item.productName}',
+      );
+
+      // 2. Checker (opsional sesuai Pengaturan Cetakan).
+      final options = await PrintOptionsService.instance.load();
+      if (!options.printTitipanToChecker) return;
+      for (final p in saved) {
+        if (!p.hasRole(PrinterRole.checker)) continue;
+        if (p.address == cashier.address) continue;
+        final bytes =
+            ReceiptBuilder(paperWidth: p.paperCols).buildTitipanSlip(
+          outletName: outletName,
+          action: action,
+          productName: item.productName,
+          qty: item.qty,
+          price: item.price,
+          sourceTable: sourceTable,
+          targetTable: targetTable,
+          performedBy: performedBy,
+          performedAt: performedAt,
+          reason: reason,
+          addons: item.addons,
+          notes: item.notes,
+          printerLabel: 'CHECKER',
+        );
+        await PrintQueueService.instance.enqueueForPrinter(
+          p,
+          bytes: bytes,
+          label: '$titleTag (CHECKER): ${item.productName}',
+        );
+      }
+    } catch (e) {
+      debugPrint('enqueueTitipanPrint error: $e');
+    }
+  }
+
   Future<void> enqueueKitchenPrints({
     required Order order,
     required List<OrderItem> items,

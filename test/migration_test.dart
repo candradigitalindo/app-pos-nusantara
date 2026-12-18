@@ -48,9 +48,9 @@ void main() {
     await testDirectory.delete(recursive: true);
   });
 
-  test('versi skema naik ke 19', () async {
+  test('versi skema naik ke 20', () async {
     final versi = (await db.rawQuery('PRAGMA user_version')).first.values.first;
-    expect(versi, 19);
+    expect(versi, 20);
   });
 
   test('migrasi v17-v19 melengkapi outbox, shift, kas keluar & audit void item',
@@ -66,6 +66,19 @@ void main() {
     // v19: audit lokal void item & waste Meja Titipan untuk laporan tutup kasir.
     expect(await columns('order_item_voids'),
         containsAll(['id', 'is_holding', 'voided_by', 'void_reason', 'voided_at']));
+    // v20: audit lokal aktivitas Meja Titipan (park/pull) untuk laporan tutup kasir.
+    expect(
+        await columns('order_item_titipan_logs'),
+        containsAll([
+          'id',
+          'action',
+          'product_name',
+          'source_table',
+          'target_table',
+          'performed_by',
+          'reason',
+          'performed_at'
+        ]));
   });
 
   test('migrasi v16 menjaga data dan jenis item historis tetap tidak diketahui',

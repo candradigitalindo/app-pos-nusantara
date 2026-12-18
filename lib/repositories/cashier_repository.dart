@@ -793,17 +793,33 @@ class CashierRepository {
     final complimentCount = (compRows.first['cnt'] as num?)?.toInt() ?? 0;
     final complimentTotal = (compRows.first['total'] as num?)?.toDouble() ?? 0;
 
-    // Void: transaksi dibatalkan di shift ini (nilai = total tagihan yang di-void).
-    final voidRows = await db.rawQuery(
+    // Void: transaksi dibatalkan di shift ini (nilai = total tagihan yang di-void)
+    // beserta rincian tiap order agar tercetak detail di struk tutup kasir.
+    final voidOrderRows = await db.rawQuery(
       '''
-      SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS total
+      SELECT id, table_number, total_amount, voided_by, void_reason, voided_at
       FROM orders
       WHERE voided_at >= ? AND voided_at < ?
+      ORDER BY voided_at ASC
     ''',
       [since, until],
     );
-    final voidCount = (voidRows.first['cnt'] as num?)?.toInt() ?? 0;
-    final voidTotal = (voidRows.first['total'] as num?)?.toDouble() ?? 0;
+    var voidCount = 0;
+    var voidTotal = 0.0;
+    final voidOrderDetails = <Map<String, dynamic>>[];
+    for (final r in voidOrderRows) {
+      final tot = (r['total_amount'] as num?)?.toDouble() ?? 0;
+      voidCount++;
+      voidTotal += tot;
+      voidOrderDetails.add({
+        'order_id': (r['id'] as String?) ?? '',
+        'table_number': (r['table_number'] as String?) ?? '',
+        'total_amount': tot,
+        'voided_by': (r['voided_by'] as String?) ?? '',
+        'void_reason': (r['void_reason'] as String?) ?? '',
+        'voided_at': (r['voided_at'] as String?) ?? '',
+      });
+    }
 
     // Void item per baris (dibedakan: void item meja biasa vs void waste dari Meja Titipan).
     final itemVoidRows = await db.rawQuery(
@@ -842,16 +858,69 @@ class CashierRepository {
       });
     }
 
+    // Aktivitas Meja Titipan (park = titip, pull = ambil) selama rentang shift.
+    final titipanLogRows = await db.rawQuery(
+      '''
+      SELECT action, product_name, qty, subtotal, source_table, target_table,
+             performed_by, reason, performed_at
+      FROM order_item_titipan_logs
+      WHERE performed_at >= ? AND performed_at < ?
+      ORDER BY performed_at ASC
+    ''',
+      [since, until],
+    );
+    var titipanParkCount = 0;
+    var titipanParkTotal = 0.0;
+    var titipanPullCount = 0;
+    var titipanPullTotal = 0.0;
+    final titipanDetails = <Map<String, dynamic>>[];
+    for (final r in titipanLogRows) {
+      final act = (r['action'] as String?) ?? '';
+      final sub = (r['subtotal'] as num?)?.toDouble() ?? 0;
+      if (act == 'park') {
+        titipanParkCount++;
+        titipanParkTotal += sub;
+      } else if (act == 'pull') {
+        titipanPullCount++;
+        titipanPullTotal += sub;
+      }
+      titipanDetails.add({
+        'action': act,
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': (r['qty'] as num?)?.toInt() ?? 0,
+        'subtotal': sub,
+        'source_table': (r['source_table'] as String?) ?? '',
+        'target_table': (r['target_table'] as String?) ?? '',
+        'performed_by': (r['performed_by'] as String?) ?? '',
+        'reason': (r['reason'] as String?) ?? '',
+        'performed_at': (r['performed_at'] as String?) ?? '',
+      });
+    }
+
     // Titipan: item yang SEDANG di Meja Titipan (snapshot saat tutup — kontrol).
     // Bukan jendela waktu; menunjukkan barang menggantung yang belum terjual.
-    final heldRows = await db.rawQuery('''
-      SELECT COUNT(*) AS cnt, COALESCE(SUM(oi.qty * oi.price), 0) AS total
+    final heldDetailRows = await db.rawQuery('''
+      SELECT oi.product_name, oi.qty, oi.price
       FROM order_items oi
       JOIN orders o ON o.id = oi.order_id
       WHERE o.is_holding = 1 AND o.payment_status != 'paid' AND o.voided_at IS NULL
+      ORDER BY oi.updated_at ASC
     ''');
-    final heldCount = (heldRows.first['cnt'] as num?)?.toInt() ?? 0;
-    final heldTotal = (heldRows.first['total'] as num?)?.toDouble() ?? 0;
+    var heldCount = 0;
+    var heldTotal = 0.0;
+    final heldItems = <Map<String, dynamic>>[];
+    for (final r in heldDetailRows) {
+      final q = (r['qty'] as num?)?.toInt() ?? 0;
+      final pr = (r['price'] as num?)?.toDouble() ?? 0;
+      final sub = q * pr;
+      heldCount++;
+      heldTotal += sub;
+      heldItems.add({
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': q,
+        'subtotal': sub,
+      });
+    }
     // Quantities come from finalized order-item snapshots, not payments:
     // partial/split payments cannot duplicate menus, and free orders count.
     // Closed legacy rows without a snapshot are Lainnya; current catalog
@@ -885,13 +954,20 @@ class CashierRepository {
       'compliment_total': complimentTotal,
       'void_count': voidCount,
       'void_total': voidTotal,
+      'void_order_details': voidOrderDetails,
       'void_item_count': voidItemCount,
       'void_item_total': voidItemTotal,
       'held_void_count': heldVoidCount,
       'held_void_total': heldVoidTotal,
       'void_item_details': voidItemDetails,
+      'titipan_park_count': titipanParkCount,
+      'titipan_park_total': titipanParkTotal,
+      'titipan_pull_count': titipanPullCount,
+      'titipan_pull_total': titipanPullTotal,
+      'titipan_details': titipanDetails,
       'held_count': heldCount, // item di Meja Titipan (belum terjual)
       'held_total': heldTotal,
+      'held_items': heldItems,
     };
   }
 
@@ -975,12 +1051,152 @@ class CashierRepository {
       count += c;
       total += t;
     }
+    // Audit void & titipan selama sesi kasir station berjalan (sejak login).
+    final voidOrderRows = await db.rawQuery(
+      '''
+      SELECT id, table_number, total_amount, voided_by, void_reason, voided_at
+      FROM orders
+      WHERE voided_at >= ?
+      ORDER BY voided_at ASC
+    ''',
+      [sinceIso],
+    );
+    var voidCount = 0;
+    var voidTotal = 0.0;
+    final voidOrderDetails = <Map<String, dynamic>>[];
+    for (final r in voidOrderRows) {
+      final tot = (r['total_amount'] as num?)?.toDouble() ?? 0;
+      voidCount++;
+      voidTotal += tot;
+      voidOrderDetails.add({
+        'order_id': (r['id'] as String?) ?? '',
+        'table_number': (r['table_number'] as String?) ?? '',
+        'total_amount': tot,
+        'voided_by': (r['voided_by'] as String?) ?? '',
+        'void_reason': (r['void_reason'] as String?) ?? '',
+        'voided_at': (r['voided_at'] as String?) ?? '',
+      });
+    }
+
+    final itemVoidRows = await db.rawQuery(
+      '''
+      SELECT is_holding, product_name, qty, subtotal, table_number, voided_by, void_reason, voided_at
+      FROM order_item_voids
+      WHERE voided_at >= ?
+      ORDER BY voided_at ASC
+    ''',
+      [sinceIso],
+    );
+    var voidItemCount = 0;
+    var voidItemTotal = 0.0;
+    var heldVoidCount = 0;
+    var heldVoidTotal = 0.0;
+    final voidItemDetails = <Map<String, dynamic>>[];
+    for (final r in itemVoidRows) {
+      final isHold = ((r['is_holding'] as num?)?.toInt() ?? 0) == 1;
+      final sub = (r['subtotal'] as num?)?.toDouble() ?? 0;
+      if (isHold) {
+        heldVoidCount++;
+        heldVoidTotal += sub;
+      } else {
+        voidItemCount++;
+        voidItemTotal += sub;
+      }
+      voidItemDetails.add({
+        'is_holding': isHold,
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': (r['qty'] as num?)?.toInt() ?? 0,
+        'subtotal': sub,
+        'table_number': (r['table_number'] as String?) ?? '',
+        'voided_by': (r['voided_by'] as String?) ?? '',
+        'void_reason': (r['void_reason'] as String?) ?? '',
+        'voided_at': (r['voided_at'] as String?) ?? '',
+      });
+    }
+
+    final titipanLogRows = await db.rawQuery(
+      '''
+      SELECT action, product_name, qty, subtotal, source_table, target_table,
+             performed_by, reason, performed_at
+      FROM order_item_titipan_logs
+      WHERE performed_at >= ?
+      ORDER BY performed_at ASC
+    ''',
+      [sinceIso],
+    );
+    var titipanParkCount = 0;
+    var titipanParkTotal = 0.0;
+    var titipanPullCount = 0;
+    var titipanPullTotal = 0.0;
+    final titipanDetails = <Map<String, dynamic>>[];
+    for (final r in titipanLogRows) {
+      final act = (r['action'] as String?) ?? '';
+      final sub = (r['subtotal'] as num?)?.toDouble() ?? 0;
+      if (act == 'park') {
+        titipanParkCount++;
+        titipanParkTotal += sub;
+      } else if (act == 'pull') {
+        titipanPullCount++;
+        titipanPullTotal += sub;
+      }
+      titipanDetails.add({
+        'action': act,
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': (r['qty'] as num?)?.toInt() ?? 0,
+        'subtotal': sub,
+        'source_table': (r['source_table'] as String?) ?? '',
+        'target_table': (r['target_table'] as String?) ?? '',
+        'performed_by': (r['performed_by'] as String?) ?? '',
+        'reason': (r['reason'] as String?) ?? '',
+        'performed_at': (r['performed_at'] as String?) ?? '',
+      });
+    }
+
+    final heldRows = await db.rawQuery('''
+      SELECT oi.product_name, oi.qty, oi.price
+      FROM order_items oi
+      JOIN orders o ON o.id = oi.order_id
+      WHERE o.is_holding = 1 AND o.payment_status != 'paid' AND o.voided_at IS NULL
+      ORDER BY oi.updated_at ASC
+    ''');
+    var heldCount = 0;
+    var heldTotal = 0.0;
+    final heldItems = <Map<String, dynamic>>[];
+    for (final r in heldRows) {
+      final q = (r['qty'] as num?)?.toInt() ?? 0;
+      final pr = (r['price'] as num?)?.toDouble() ?? 0;
+      final sub = q * pr;
+      heldCount++;
+      heldTotal += sub;
+      heldItems.add({
+        'product_name': (r['product_name'] as String?) ?? '',
+        'qty': q,
+        'subtotal': sub,
+      });
+    }
+
     return {
       'cashier': cashierName,
       'since': sinceIso,
       'count': count,
       'total': total,
       'by_method': methods,
+      'void_count': voidCount,
+      'void_total': voidTotal,
+      'void_order_details': voidOrderDetails,
+      'void_item_count': voidItemCount,
+      'void_item_total': voidItemTotal,
+      'held_void_count': heldVoidCount,
+      'held_void_total': heldVoidTotal,
+      'void_item_details': voidItemDetails,
+      'titipan_park_count': titipanParkCount,
+      'titipan_park_total': titipanParkTotal,
+      'titipan_pull_count': titipanPullCount,
+      'titipan_pull_total': titipanPullTotal,
+      'titipan_details': titipanDetails,
+      'held_count': heldCount,
+      'held_total': heldTotal,
+      'held_items': heldItems,
     };
   }
 

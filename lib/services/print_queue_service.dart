@@ -21,6 +21,7 @@ class PrintQueueService {
 
   Timer? _timer;
   bool _draining = false;
+  bool _drainRequested = false;
 
   static const _pollInterval = Duration(milliseconds: 1500);
   static const _maxRetries = 5;
@@ -78,9 +79,14 @@ class PrintQueueService {
   // ── Worker ──────────────────────────────────────────────────────────────────
 
   Future<void> _drain() async {
-    if (_draining) return;
+    if (_draining) {
+      _drainRequested = true;
+      return;
+    }
     _draining = true;
     try {
+      do {
+        _drainRequested = false;
       final db = await _db.database;
       final nowIso = DateTime.now().toIso8601String();
 
@@ -120,7 +126,7 @@ class PrintQueueService {
         orderBy: 'created_at ASC',
         limit: _batchLimit,
       );
-      if (jobs.isEmpty) return;
+      if (jobs.isEmpty) break;
 
       // Serial: satu job selesai dulu sebelum job berikutnya (aman untuk BT).
       final now = DateTime.now();
@@ -151,6 +157,7 @@ class PrintQueueService {
         if (claimed == 0) continue; // sudah diklaim proses lain
         await _processJob(job);
       }
+      } while (_drainRequested);
     } catch (e) {
       debugPrint('PrintQueue drain error: $e');
     } finally {

@@ -32,7 +32,7 @@ class AppDatabase {
 
     return openDatabase(
       path,
-      version: 19,
+      version: 20,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onConfigure: _onConfigure,
@@ -221,6 +221,12 @@ class AppDatabase {
       await db.execute(_orderItemVoidsSql);
       await db.execute(_orderItemVoidsIndexSql);
     }
+    if (oldVersion < 20) {
+      // Log lokal aktivitas Meja Titipan (park/pull) agar seluruh titip & ambil
+      // selama shift tercatat dan selalu tercetak di struk tutup kasir / station.
+      await db.execute(_orderItemTitipanLogsSql);
+      await db.execute(_orderItemTitipanLogsIndexSql);
+    }
   }
 
   static Future<void> _addColumnIfMissing(
@@ -330,6 +336,30 @@ class AppDatabase {
   static const String _orderItemVoidsIndexSql =
       'CREATE INDEX IF NOT EXISTS idx_order_item_voids_voided_at '
       'ON order_item_voids(voided_at)';
+
+  // Audit lokal aktivitas Meja Titipan (park = titip, pull = ambil) agar
+  // histori lengkap tetap tercetak di laporan & struk tutup kasir meski saat
+  // penutupan shift Meja Titipan sudah kosong.
+  static const String _orderItemTitipanLogsSql = '''
+    CREATE TABLE IF NOT EXISTS order_item_titipan_logs (
+      id TEXT PRIMARY KEY,
+      action TEXT NOT NULL CHECK (action IN ('park', 'pull')),
+      item_id TEXT NOT NULL,
+      product_name TEXT NOT NULL,
+      qty INTEGER NOT NULL,
+      price REAL NOT NULL,
+      subtotal REAL NOT NULL,
+      source_table TEXT NOT NULL DEFAULT '',
+      target_table TEXT NOT NULL DEFAULT '',
+      performed_by TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      performed_at DATETIME NOT NULL
+    )
+  ''';
+
+  static const String _orderItemTitipanLogsIndexSql =
+      'CREATE INDEX IF NOT EXISTS idx_order_item_titipan_logs_at '
+      'ON order_item_titipan_logs(performed_at)';
 
   // Antrian cetak dapur/bar (durable + retry). Struk kasir TIDAK lewat sini.
   static const String _kitchenPrintJobsSql = '''
@@ -733,6 +763,10 @@ class AppDatabase {
     // Local audit log for item voids & Meja Titipan waste
     await db.execute(_orderItemVoidsSql);
     await db.execute(_orderItemVoidsIndexSql);
+
+    // Local audit log for Meja Titipan park/pull activity
+    await db.execute(_orderItemTitipanLogsSql);
+    await db.execute(_orderItemTitipanLogsIndexSql);
 
     // Kitchen/Bar Print Jobs (durable queue + retry)
     await db.execute(_kitchenPrintJobsSql);

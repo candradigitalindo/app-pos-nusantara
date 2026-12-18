@@ -3318,16 +3318,16 @@ class _CloseShiftDialogState extends State<CloseShiftDialog> {
                   final viTot = (r['void_item_total'] as num?)?.toDouble() ?? 0;
                   final hvCnt = (r['held_void_count'] as num?)?.toInt() ?? 0;
                   final hvTot = (r['held_void_total'] as num?)?.toDouble() ?? 0;
+                  final tpCnt =
+                      (r['titipan_park_count'] as num?)?.toInt() ?? 0;
+                  final tpTot =
+                      (r['titipan_park_total'] as num?)?.toDouble() ?? 0;
+                  final tuCnt =
+                      (r['titipan_pull_count'] as num?)?.toInt() ?? 0;
+                  final tuTot =
+                      (r['titipan_pull_total'] as num?)?.toDouble() ?? 0;
                   final hCnt = (r['held_count'] as num?)?.toInt() ?? 0;
                   final hTot = (r['held_total'] as num?)?.toDouble() ?? 0;
-                  if (dCnt == 0 &&
-                      kCnt == 0 &&
-                      vCnt == 0 &&
-                      viCnt == 0 &&
-                      hvCnt == 0 &&
-                      hCnt == 0) {
-                    return const SizedBox.shrink();
-                  }
                   return Padding(
                     padding: const EdgeInsets.only(top: 12),
                     child: Container(
@@ -3361,23 +3361,29 @@ class _CloseShiftDialogState extends State<CloseShiftDialog> {
                           _row('Void Order ($vCnt)', CurrencyHelper.format(vTot),
                               icon: Icons.block_outlined,
                               iconColor: AppColors.danger),
-                          if (viCnt > 0) ...[
-                            const SizedBox(height: 6),
-                            _row('Void Item ($viCnt)',
-                                CurrencyHelper.format(viTot),
-                                icon: Icons.remove_circle_outline,
-                                iconColor: AppColors.danger),
-                          ],
-                          if (hvCnt > 0) ...[
-                            const SizedBox(height: 6),
-                            _row('Void Titipan/Waste ($hvCnt)',
-                                CurrencyHelper.format(hvTot),
-                                icon: Icons.delete_forever_outlined,
-                                iconColor: AppColors.danger),
-                          ],
+                          const SizedBox(height: 6),
+                          _row('Void Item ($viCnt)',
+                              CurrencyHelper.format(viTot),
+                              icon: Icons.remove_circle_outline,
+                              iconColor: AppColors.danger),
+                          const SizedBox(height: 6),
+                          _row('Void Titipan/Waste ($hvCnt)',
+                              CurrencyHelper.format(hvTot),
+                              icon: Icons.delete_forever_outlined,
+                              iconColor: AppColors.danger),
+                          const SizedBox(height: 6),
+                          _row('Titip Meja ($tpCnt)',
+                              CurrencyHelper.format(tpTot),
+                              icon: Icons.move_to_inbox_outlined,
+                              iconColor: AppColors.warning),
+                          const SizedBox(height: 6),
+                          _row('Ambil Titipan ($tuCnt)',
+                              CurrencyHelper.format(tuTot),
+                              icon: Icons.outbox_outlined,
+                              iconColor: AppColors.moduleKasir),
                           if (hCnt > 0) ...[
                             const SizedBox(height: 6),
-                            _row('Titipan blm terjual ($hCnt)',
+                            _row('Sisa Titipan ($hCnt)',
                                 CurrencyHelper.format(hTot),
                                 icon: Icons.inventory_2_outlined,
                                 iconColor: AppColors.warning),

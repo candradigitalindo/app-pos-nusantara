@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/models.dart';
 import '../../repositories/product_repository.dart';
 import '../../services/cash_drawer_service.dart';
+import '../../services/print_options_service.dart';
 import '../../services/printer_service.dart';
 import '../../theme/theme.dart';
 import '../../widgets/ui/ui.dart';
@@ -31,6 +32,9 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen>
   // Laci kasir (cash drawer) — dibuka lewat printer struk.
   CashDrawerSettings _drawer = const CashDrawerSettings();
   bool _drawerTesting = false;
+
+  // Opsi cetakan Void (Dapur/Bar) & Titipan (Checker).
+  PrintOptions _printOptions = const PrintOptions();
 
   // Bluetooth scan
   List<PrinterDevice> _btDevices = [];
@@ -61,12 +65,14 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen>
       _service.getSavedPrinters(),
       _productRepo.getCategories(),
       CashDrawerService.instance.settings(),
+      PrintOptionsService.instance.load(),
     ]);
     if (mounted) {
       setState(() {
         _saved = results[0] as List<PrinterDevice>;
         _categories = results[1] as List<Category>;
         _drawer = results[2] as CashDrawerSettings;
+        _printOptions = results[3] as PrintOptions;
       });
     }
   }
@@ -308,6 +314,11 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen>
     if (mounted) setState(() => _drawer = next);
   }
 
+  Future<void> _savePrintOptions(PrintOptions next) async {
+    await PrintOptionsService.instance.save(next);
+    if (mounted) setState(() => _printOptions = next);
+  }
+
   /// Tes buka laci memakai pengaturan yang SEDANG tampil (pin & durasi pulsa),
   /// supaya kasir bisa mencoba kombinasi sebelum yakin menyimpannya.
   Future<void> _testDrawer() async {
@@ -398,6 +409,8 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen>
       padding: const EdgeInsets.all(AppSpacing.md),
       children: [
         _buildCashDrawerCard(),
+        const SizedBox(height: AppSpacing.md),
+        _buildVoidTitipanPrintCard(),
         const SizedBox(height: AppSpacing.md),
         if (_saved.isEmpty)
           const Padding(
@@ -545,6 +558,98 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen>
             size: AppButtonSize.medium,
             loading: _drawerTesting,
             onPressed: _drawerTesting || _saved.isEmpty ? null : _testDrawer,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Kartu pengaturan cetakan slip VOID & MEJA TITIPAN.
+  /// Printer kasir & laporan tutup kasir SELALU mencetak bukti Void/Titipan;
+  /// opsi di sini mengatur apakah stasiun Dapur/Bar & Checker ikut dicetak.
+  Widget _buildVoidTitipanPrintCard() {
+    return AppCard(
+      padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.md, vertical: AppSpacing.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const IconBadge(
+                icon: Icons.receipt_long_rounded,
+                color: AppColors.danger,
+                size: 44,
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Cetakan Void & Titip Meja', style: AppType.title),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Slip audit kasir & tutup shift selalu tercetak di semua kondisi',
+                      style: AppType.caption,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const Divider(height: AppSpacing.lg, color: AppColors.border),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Cetak Void Item ke Dapur / Bar',
+                        style: AppType.label),
+                    const SizedBox(height: 2),
+                    Text(
+                      _printOptions.printVoidToKitchen
+                          ? 'Aktif — kirim tiket BATAL/VOID ke printer dapur/bar & checker saat item dihapus dari meja'
+                          : 'Mati — hanya cetak bukti void di printer kasir (dapur/bar tidak dicetak)',
+                      style: AppType.caption,
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                key: const Key('switch_print_void_kitchen'),
+                value: _printOptions.printVoidToKitchen,
+                onChanged: (v) => _savePrintOptions(
+                    _printOptions.copyWith(printVoidToKitchen: v)),
+              ),
+            ],
+          ),
+          const Divider(height: AppSpacing.md, color: AppColors.border),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Cetak Slip Titip/Ambil ke Checker',
+                        style: AppType.label),
+                    const SizedBox(height: 2),
+                    Text(
+                      _printOptions.printTitipanToChecker
+                          ? 'Aktif — slip Titip Meja & Ambil Titipan ikut tercetak di printer checker'
+                          : 'Mati — slip Titip Meja & Ambil Titipan hanya tercetak di printer kasir',
+                      style: AppType.caption,
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                key: const Key('switch_print_titipan_checker'),
+                value: _printOptions.printTitipanToChecker,
+                onChanged: (v) => _savePrintOptions(
+                    _printOptions.copyWith(printTitipanToChecker: v)),
+              ),
+            ],
           ),
         ],
       ),

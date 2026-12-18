@@ -310,49 +310,13 @@ class ReceiptBuilder {
 
     _addShiftMenuSummary(buf, report);
 
-    // Pengawasan: diskon, kompliment, void (tidak memengaruhi kas laci)
-    final discountCount = (report['discount_count'] as num?)?.toInt() ?? 0;
-    final discountTotal = (report['discount_total'] as num?)?.toDouble() ?? 0;
-    final complimentCount = (report['compliment_count'] as num?)?.toInt() ?? 0;
-    final complimentTotal =
-        (report['compliment_total'] as num?)?.toDouble() ?? 0;
-    final voidCount = (report['void_count'] as num?)?.toInt() ?? 0;
-    final voidTotal = (report['void_total'] as num?)?.toDouble() ?? 0;
-    final voidItemCount = (report['void_item_count'] as num?)?.toInt() ?? 0;
-    final voidItemTotal = (report['void_item_total'] as num?)?.toDouble() ?? 0;
-    final heldVoidCount = (report['held_void_count'] as num?)?.toInt() ?? 0;
-    final heldVoidTotal = (report['held_void_total'] as num?)?.toDouble() ?? 0;
-    final heldCount = (report['held_count'] as num?)?.toInt() ?? 0;
-    final heldTotal = (report['held_total'] as num?)?.toDouble() ?? 0;
-    if (discountCount > 0 ||
-        complimentCount > 0 ||
-        voidCount > 0 ||
-        voidItemCount > 0 ||
-        heldVoidCount > 0 ||
-        heldCount > 0) {
-      buf.addAll(_Esc.boldOn());
-      buf.addAll(_Esc.line('DISKON / KOMPLIMEN / VOID / TITIPAN'));
-      buf.addAll(_Esc.boldOff());
-      buf.addAll(_Esc.line(_rightAlign(
-          'Diskon ($discountCount)', _formatAmount(discountTotal))));
-      buf.addAll(_Esc.line(_rightAlign(
-          'Kompliment ($complimentCount)', _formatAmount(complimentTotal))));
-      buf.addAll(_Esc
-          .line(_rightAlign('Void ($voidCount)', _formatAmount(voidTotal))));
-      if (voidItemCount > 0) {
-        buf.addAll(_Esc.line(_rightAlign(
-            'Void Item ($voidItemCount)', _formatAmount(voidItemTotal))));
-      }
-      if (heldVoidCount > 0) {
-        buf.addAll(_Esc.line(_rightAlign(
-            'Void Titipan ($heldVoidCount)', _formatAmount(heldVoidTotal))));
-      }
-      if (heldCount > 0) {
-        buf.addAll(_Esc.line(_rightAlign(
-            'Titipan blm terjual ($heldCount)', _formatAmount(heldTotal))));
-      }
-      buf.addAll(_Esc.line(_divider()));
-    }
+    // Pengawasan: diskon, kompliment, void, & titipan — SELALU dicetak
+    // termasuk saat bernilai 0 dan dilengkapi rincian per baris untuk audit fisik.
+    _addAuditVoidTitipanSection(
+      buf,
+      report,
+      includeDiscountCompliment: true,
+    );
 
     // Rincian per kasir (termasuk kasir station)
     final byCashier = (report['by_cashier'] as List?) ?? const [];
@@ -503,6 +467,14 @@ class ReceiptBuilder {
     buf.addAll(_Esc.size(0, 0));
     buf.addAll(_Esc.boldOff());
     buf.addAll(_Esc.line(_divider()));
+
+    // Audit Void & Meja Titipan selama sesi kasir station — selalu dicetak.
+    _addAuditVoidTitipanSection(
+      buf,
+      summary,
+      includeDiscountCompliment: false,
+      sectionTitle: 'VOID & TITIPAN (SESI INI)',
+    );
 
     buf.addAll(_Esc.centerAlign());
     buf.addAll(_Esc.line('Bukan penutupan shift.'));
@@ -718,6 +690,302 @@ class ReceiptBuilder {
     return Uint8List.fromList(buf);
   }
 
+  /// Slip bukti VOID ITEM / VOID TITIPAN (WASTE) untuk printer kasir.
+  /// Dicetak otomatis setiap kali item dibatalkan (meja tamu maupun Meja Titipan).
+  Uint8List buildVoidItemSlip({
+    required String outletName,
+    required String orderId,
+    required String tableNumber,
+    required bool isHolding,
+    required String productName,
+    required int qty,
+    required double price,
+    required String voidedBy,
+    required DateTime voidedAt,
+    String reason = '',
+    String addons = '',
+    String notes = '',
+  }) {
+    final buf = <int>[];
+    buf.addAll(_Esc.init());
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.line(_clean(outletName)));
+    buf.addAll(_Esc.size(1, 1));
+    buf.addAll(_Esc.line(isHolding ? 'VOID TITIPAN' : 'VOID ITEM'));
+    buf.addAll(_Esc.size(0, 0));
+    if (isHolding) {
+      buf.addAll(_Esc.line('(WASTE MEJA TITIPAN)'));
+    }
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.line(_divider()));
+
+    final shortId = orderId.length >= 8
+        ? orderId.substring(0, 8).toUpperCase()
+        : orderId.toUpperCase();
+    _labeled(buf, 'Order', '#$shortId');
+    _labeled(buf, 'Meja', isHolding ? 'MEJA TITIPAN' : tableNumber);
+    _labeled(buf, 'Waktu', _formatDateTime(voidedAt));
+    _labeled(buf, 'Izin (PIN)', voidedBy);
+    buf.addAll(_Esc.line(_divider()));
+
+    final subtotal = price * qty;
+    buf.addAll(_Esc.boldOn());
+    for (final line in _wrapMenuName(_clean(productName), paperWidth)) {
+      buf.addAll(_Esc.line(line));
+    }
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.line(_rightAlign(
+        '  $qty x ${_formatAmount(price)}', 'Rp ${_formatAmount(subtotal)}')));
+    if (addons.trim().isNotEmpty) {
+      _labeled(buf, 'Add-on', addons);
+    }
+    if (notes.trim().isNotEmpty) {
+      _labeled(buf, 'Catatan', notes);
+    }
+    buf.addAll(_Esc.line(_divider()));
+    _labeled(buf, 'Alasan', reason.trim().isEmpty ? '-' : reason.trim());
+    buf.addAll(_Esc.line(_divider()));
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.feedLine(1));
+    buf.addAll(_Esc.line('Paraf Manager'));
+    buf.addAll(_Esc.feedLine(3));
+    buf.addAll(_Esc.line('(__________________)'));
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.feedLine(2));
+    buf.addAll(_Esc.cutPartial());
+    return Uint8List.fromList(buf);
+  }
+
+  /// Tiket pembatalan besar untuk printer DAPUR / BAR / CHECKER agar stasiun
+  /// segera menghentikan pembuatan item yang di-void dari meja tamu.
+  Uint8List buildKitchenVoidTicket({
+    required String orderId,
+    required String tableNumber,
+    required String productName,
+    required int qty,
+    required String voidedBy,
+    required DateTime voidedAt,
+    String printerLabel = 'DAPUR',
+    String reason = '',
+    String addons = '',
+    String notes = '',
+  }) {
+    final buf = <int>[];
+    buf.addAll(_Esc.init());
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.size(1, 1));
+    buf.addAll(_Esc.line('*** BATAL / VOID ***'));
+    buf.addAll(_Esc.line(_clean(printerLabel)));
+    buf.addAll(_Esc.size(0, 0));
+    buf.addAll(_Esc.line('JANGAN DIMASAK / DIBUAT'));
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.line(_divider()));
+
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.size(1, 1));
+    buf.addAll(_Esc.line('MEJA ${_clean(tableNumber)}'));
+    buf.addAll(_Esc.size(0, 0));
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.leftAlign());
+
+    final shortId = orderId.length >= 8
+        ? orderId.substring(0, 8).toUpperCase()
+        : orderId.toUpperCase();
+    buf.addAll(_Esc.line('Order : #$shortId'));
+    buf.addAll(_Esc.line('Waktu : ${_formatDateTime(voidedAt)}'));
+    buf.addAll(_Esc.line('Oleh  : ${_clean(voidedBy)}'));
+    buf.addAll(_Esc.line(_divider()));
+
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.size(1, 1));
+    final itemText = '- ${qty}x ${_clean(productName)}';
+    for (final line in _wrapMenuName(itemText, paperWidth ~/ 2)) {
+      buf.addAll(_Esc.line(line));
+    }
+    buf.addAll(_Esc.size(0, 0));
+    buf.addAll(_Esc.boldOff());
+
+    if (addons.trim().isNotEmpty) {
+      buf.addAll(_Esc.line('  + ${_clean(addons)}'));
+    }
+    if (notes.trim().isNotEmpty) {
+      buf.addAll(_Esc.line('  * ${_clean(notes)}'));
+    }
+    if (reason.trim().isNotEmpty) {
+      buf.addAll(_Esc.line(_divider()));
+      _labeled(buf, 'Alasan', reason.trim());
+    }
+    buf.addAll(_Esc.line(_divider()));
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.line('--- BATAL ---'));
+    buf.addAll(_Esc.feedLine(3));
+    buf.addAll(_Esc.cutPartial());
+    return Uint8List.fromList(buf);
+  }
+
+  /// Slip bukti VOID TRANSAKSI LUNAS (pembatalan / refund order yang sudah dibayar).
+  Uint8List buildVoidOrderSlip({
+    required String outletName,
+    required String orderId,
+    required String tableNumber,
+    required double totalAmount,
+    required List<OrderItem> items,
+    required Map<String, double> paymentBreakdown,
+    required String voidedBy,
+    required DateTime voidedAt,
+    String reason = '',
+    double crossShiftCashRefund = 0,
+  }) {
+    final buf = <int>[];
+    buf.addAll(_Esc.init());
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.line(_clean(outletName)));
+    buf.addAll(_Esc.size(1, 1));
+    buf.addAll(_Esc.line('VOID TRANSAKSI'));
+    buf.addAll(_Esc.size(0, 0));
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.line(_divider()));
+
+    final shortId = orderId.length >= 8
+        ? orderId.substring(0, 8).toUpperCase()
+        : orderId.toUpperCase();
+    _labeled(buf, 'Order', '#$shortId');
+    _labeled(buf, 'Meja', tableNumber);
+    _labeled(buf, 'Waktu Void', _formatDateTime(voidedAt));
+    _labeled(buf, 'Izin (PIN)', voidedBy);
+    buf.addAll(_Esc.line(_divider()));
+
+    if (items.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('ITEM DIBATALKAN'));
+      buf.addAll(_Esc.boldOff());
+      for (final it in items) {
+        for (final line in _wrapMenuName(_clean(it.productName), paperWidth)) {
+          buf.addAll(_Esc.line(line));
+        }
+        buf.addAll(_Esc.line(_rightAlign(
+            '  ${it.qty} x ${_formatAmount(it.price)}',
+            _formatAmount(it.price * it.qty))));
+      }
+      buf.addAll(_Esc.line(_divider()));
+    }
+
+    if (paymentBreakdown.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('PEMBAYARAN AWAL'));
+      buf.addAll(_Esc.boldOff());
+      for (final e in paymentBreakdown.entries) {
+        buf.addAll(_Esc.line(_rightAlign(
+            _paymentMethodLabel(e.key), 'Rp ${_formatAmount(e.value)}')));
+      }
+      buf.addAll(_Esc.line(_divider()));
+    }
+
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.size(0, 1));
+    buf.addAll(_Esc.line(
+        _rightAlign('TOTAL VOID', 'Rp ${_formatAmount(totalAmount)}')));
+    buf.addAll(_Esc.size(0, 0));
+    buf.addAll(_Esc.boldOff());
+
+    if (crossShiftCashRefund > 0) {
+      buf.addAll(_Esc.line(_rightAlign(
+          'Refund Kas Laci', '-Rp ${_formatAmount(crossShiftCashRefund)}')));
+      buf.addAll(_Esc.line('(Transaksi dari shift sebelumnya)'));
+    }
+
+    buf.addAll(_Esc.line(_divider()));
+    _labeled(buf, 'Alasan', reason.trim().isEmpty ? '-' : reason.trim());
+    buf.addAll(_Esc.line(_divider()));
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.feedLine(1));
+    buf.addAll(_Esc.line('Paraf Manager'));
+    buf.addAll(_Esc.feedLine(3));
+    buf.addAll(_Esc.line('(__________________)'));
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.feedLine(2));
+    buf.addAll(_Esc.cutPartial());
+    return Uint8List.fromList(buf);
+  }
+
+  /// Slip bukti aktivitas Meja Titipan:
+  /// - action == "park" -> TITIP MEJA (meja tamu -> MEJA TITIPAN)
+  /// - action == "pull" -> AMBIL TITIPAN (MEJA TITIPAN -> meja tamu)
+  Uint8List buildTitipanSlip({
+    required String outletName,
+    required String action,
+    required String productName,
+    required int qty,
+    required double price,
+    required String sourceTable,
+    required String targetTable,
+    required String performedBy,
+    required DateTime performedAt,
+    String reason = '',
+    String addons = '',
+    String notes = '',
+    String printerLabel = '',
+  }) {
+    final isPark = action == 'park';
+    final buf = <int>[];
+    buf.addAll(_Esc.init());
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.line(_clean(outletName)));
+    buf.addAll(_Esc.size(1, 1));
+    buf.addAll(_Esc.line(isPark ? 'TITIP MEJA' : 'AMBIL TITIPAN'));
+    buf.addAll(_Esc.size(0, 0));
+    if (printerLabel.trim().isNotEmpty) {
+      buf.addAll(_Esc.line('[${_clean(printerLabel)}]'));
+    }
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.line(_divider()));
+
+    _labeled(buf, 'Dari', sourceTable);
+    _labeled(buf, 'Ke', targetTable);
+    _labeled(buf, 'Waktu', _formatDateTime(performedAt));
+    _labeled(buf, isPark ? 'Izin (PIN)' : 'Petugas', performedBy);
+    buf.addAll(_Esc.line(_divider()));
+
+    final subtotal = price * qty;
+    buf.addAll(_Esc.boldOn());
+    for (final line in _wrapMenuName(_clean(productName), paperWidth)) {
+      buf.addAll(_Esc.line(line));
+    }
+    buf.addAll(_Esc.boldOff());
+    buf.addAll(_Esc.line(_rightAlign(
+        '  $qty x ${_formatAmount(price)}', 'Rp ${_formatAmount(subtotal)}')));
+    if (addons.trim().isNotEmpty) {
+      _labeled(buf, 'Add-on', addons);
+    }
+    if (notes.trim().isNotEmpty) {
+      _labeled(buf, 'Catatan', notes);
+    }
+    if (reason.trim().isNotEmpty) {
+      buf.addAll(_Esc.line(_divider()));
+      _labeled(buf, 'Alasan', reason.trim());
+    }
+    buf.addAll(_Esc.line(_divider()));
+    buf.addAll(_Esc.centerAlign());
+    buf.addAll(_Esc.line('Tidak cetak dapur ulang'));
+    if (isPark) {
+      buf.addAll(_Esc.feedLine(1));
+      buf.addAll(_Esc.line('Paraf Manager'));
+      buf.addAll(_Esc.feedLine(3));
+      buf.addAll(_Esc.line('(__________________)'));
+    }
+    buf.addAll(_Esc.leftAlign());
+    buf.addAll(_Esc.feedLine(2));
+    buf.addAll(_Esc.cutPartial());
+    return Uint8List.fromList(buf);
+  }
+
   /// "Label        : nilai", nilai panjang dibungkus dengan indentasi.
   void _labeled(List<int> buf, String label, String value) {
     const labelWidth = 13;
@@ -744,6 +1012,204 @@ class ReceiptBuilder {
       .trim();
 
   // ── Private helpers ─────────────────────────────────────────────────────────
+
+  /// Cetak blok pengawasan Void & Meja Titipan beserta rincian tiap kejadian.
+  /// Selalu dicetak (termasuk saat angka 0) agar audit fisik di semua kondisi
+  /// konsisten dan tidak bisa disembunyikan.
+  void _addAuditVoidTitipanSection(
+    List<int> buf,
+    Map<String, dynamic> report, {
+    required bool includeDiscountCompliment,
+    String sectionTitle = 'DISKON / KOMPLIMEN / VOID / TITIPAN',
+  }) {
+    final discountCount = (report['discount_count'] as num?)?.toInt() ?? 0;
+    final discountTotal = (report['discount_total'] as num?)?.toDouble() ?? 0;
+    final complimentCount =
+        (report['compliment_count'] as num?)?.toInt() ?? 0;
+    final complimentTotal =
+        (report['compliment_total'] as num?)?.toDouble() ?? 0;
+    final voidCount = (report['void_count'] as num?)?.toInt() ?? 0;
+    final voidTotal = (report['void_total'] as num?)?.toDouble() ?? 0;
+    final voidItemCount =
+        (report['void_item_count'] as num?)?.toInt() ?? 0;
+    final voidItemTotal =
+        (report['void_item_total'] as num?)?.toDouble() ?? 0;
+    final heldVoidCount =
+        (report['held_void_count'] as num?)?.toInt() ?? 0;
+    final heldVoidTotal =
+        (report['held_void_total'] as num?)?.toDouble() ?? 0;
+    final titipanParkCount =
+        (report['titipan_park_count'] as num?)?.toInt() ?? 0;
+    final titipanParkTotal =
+        (report['titipan_park_total'] as num?)?.toDouble() ?? 0;
+    final titipanPullCount =
+        (report['titipan_pull_count'] as num?)?.toInt() ?? 0;
+    final titipanPullTotal =
+        (report['titipan_pull_total'] as num?)?.toDouble() ?? 0;
+    final heldCount = (report['held_count'] as num?)?.toInt() ?? 0;
+    final heldTotal = (report['held_total'] as num?)?.toDouble() ?? 0;
+
+    buf.addAll(_Esc.boldOn());
+    buf.addAll(_Esc.line(sectionTitle));
+    buf.addAll(_Esc.boldOff());
+    if (includeDiscountCompliment) {
+      buf.addAll(_Esc.line(_rightAlign(
+          'Diskon ($discountCount)', _formatAmount(discountTotal))));
+      buf.addAll(_Esc.line(_rightAlign(
+          'Kompliment ($complimentCount)', _formatAmount(complimentTotal))));
+    }
+    buf.addAll(_Esc.line(
+        _rightAlign('Void Order ($voidCount)', _formatAmount(voidTotal))));
+    buf.addAll(_Esc.line(_rightAlign(
+        'Void Item ($voidItemCount)', _formatAmount(voidItemTotal))));
+    buf.addAll(_Esc.line(_rightAlign(
+        'Void Titipan ($heldVoidCount)', _formatAmount(heldVoidTotal))));
+    buf.addAll(_Esc.line(_rightAlign(
+        'Titip Meja ($titipanParkCount)', _formatAmount(titipanParkTotal))));
+    buf.addAll(_Esc.line(_rightAlign(
+        'Ambil Titipan ($titipanPullCount)',
+        _formatAmount(titipanPullTotal))));
+    buf.addAll(_Esc.line(_rightAlign(
+        'Sisa Titipan ($heldCount)', _formatAmount(heldTotal))));
+
+    // Rincian Void Order (transaksi lunas yang dibatalkan)
+    final voidOrderDetails =
+        (report['void_order_details'] as List? ?? const []).whereType<Map>();
+    if (voidOrderDetails.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('RINCIAN VOID ORDER'));
+      buf.addAll(_Esc.boldOff());
+      for (final d in voidOrderDetails) {
+        final oid = (d['order_id'] as String?) ?? '';
+        final shortId =
+            oid.length >= 8 ? oid.substring(0, 8).toUpperCase() : oid;
+        final tbl = _clean((d['table_number'] as String?) ?? '');
+        final tot = (d['total_amount'] as num?)?.toDouble() ?? 0;
+        final by = _clean((d['voided_by'] as String?) ?? '');
+        final reason = _clean((d['void_reason'] as String?) ?? '');
+        buf.addAll(_Esc.line(_rightAlign(
+            ' #$shortId Meja $tbl', _formatAmount(tot))));
+        final meta = [
+          if (by.isNotEmpty) 'PIN:$by',
+          if (reason.isNotEmpty) reason,
+        ].join(' | ');
+        if (meta.isNotEmpty) {
+          for (final l in _wrapMenuName(meta, paperWidth - 2)) {
+            buf.addAll(_Esc.line('  $l'));
+          }
+        }
+      }
+    }
+
+    // Rincian Void Item (meja biasa & waste Meja Titipan)
+    final voidItemDetails =
+        (report['void_item_details'] as List? ?? const []).whereType<Map>();
+    if (voidItemDetails.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('RINCIAN VOID ITEM / WASTE'));
+      buf.addAll(_Esc.boldOff());
+      for (final d in voidItemDetails) {
+        final isHold = d['is_holding'] == true;
+        final name = _clean((d['product_name'] as String?) ?? '');
+        final qty = (d['qty'] as num?)?.toInt() ?? 0;
+        final sub = (d['subtotal'] as num?)?.toDouble() ?? 0;
+        final tbl = _clean((d['table_number'] as String?) ?? '');
+        final by = _clean((d['voided_by'] as String?) ?? '');
+        final reason = _clean((d['void_reason'] as String?) ?? '');
+        final tag = isHold ? '[WASTE TITIPAN]' : '[Meja $tbl]';
+        buf.addAll(_Esc.line(' $tag'));
+        final left = ' ${qty}x $name';
+        final right = _formatAmount(sub);
+        if (left.length + right.length + 1 <= paperWidth) {
+          buf.addAll(_Esc.line(_rightAlign(left, right)));
+        } else {
+          for (final l in _wrapMenuName(left.trim(), paperWidth - 1)) {
+            buf.addAll(_Esc.line(' $l'));
+          }
+          buf.addAll(_Esc.line(_rightAlign('  Subtotal', right)));
+        }
+        final meta = [
+          if (by.isNotEmpty) 'PIN:$by',
+          if (reason.isNotEmpty) reason,
+        ].join(' | ');
+        if (meta.isNotEmpty) {
+          for (final l in _wrapMenuName(meta, paperWidth - 2)) {
+            buf.addAll(_Esc.line('  $l'));
+          }
+        }
+      }
+    }
+
+    // Rincian Aktivitas Titip Meja & Ambil Titipan
+    final titipanDetails =
+        (report['titipan_details'] as List? ?? const []).whereType<Map>();
+    if (titipanDetails.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('RINCIAN TITIP MEJA'));
+      buf.addAll(_Esc.boldOff());
+      for (final d in titipanDetails) {
+        final act = (d['action'] as String?) ?? '';
+        final name = _clean((d['product_name'] as String?) ?? '');
+        final qty = (d['qty'] as num?)?.toInt() ?? 0;
+        final sub = (d['subtotal'] as num?)?.toDouble() ?? 0;
+        final src = _clean((d['source_table'] as String?) ?? '');
+        final dst = _clean((d['target_table'] as String?) ?? '');
+        final by = _clean((d['performed_by'] as String?) ?? '');
+        final reason = _clean((d['reason'] as String?) ?? '');
+        final tag = act == 'park'
+            ? '[TITIP $src->$dst]'
+            : '[AMBIL $src->$dst]';
+        for (final l in _wrapMenuName(tag, paperWidth - 1)) {
+          buf.addAll(_Esc.line(' $l'));
+        }
+        final left = ' ${qty}x $name';
+        final right = _formatAmount(sub);
+        if (left.length + right.length + 1 <= paperWidth) {
+          buf.addAll(_Esc.line(_rightAlign(left, right)));
+        } else {
+          for (final l in _wrapMenuName(left.trim(), paperWidth - 1)) {
+            buf.addAll(_Esc.line(' $l'));
+          }
+          buf.addAll(_Esc.line(_rightAlign('  Subtotal', right)));
+        }
+        final meta = [
+          if (by.isNotEmpty) (act == 'park' ? 'PIN:$by' : 'Oleh:$by'),
+          if (reason.isNotEmpty) reason,
+        ].join(' | ');
+        if (meta.isNotEmpty) {
+          for (final l in _wrapMenuName(meta, paperWidth - 2)) {
+            buf.addAll(_Esc.line('  $l'));
+          }
+        }
+      }
+    }
+
+    // Sisa item di Meja Titipan (bila masih ada saat snapshot)
+    final heldItems =
+        (report['held_items'] as List? ?? const []).whereType<Map>();
+    if (heldItems.isNotEmpty) {
+      buf.addAll(_Esc.boldOn());
+      buf.addAll(_Esc.line('SISA TITIPAN BLM TERJUAL'));
+      buf.addAll(_Esc.boldOff());
+      for (final d in heldItems) {
+        final name = _clean((d['product_name'] as String?) ?? '');
+        final qty = (d['qty'] as num?)?.toInt() ?? 0;
+        final sub = (d['subtotal'] as num?)?.toDouble() ?? 0;
+        final left = ' ${qty}x $name';
+        final right = _formatAmount(sub);
+        if (left.length + right.length + 1 <= paperWidth) {
+          buf.addAll(_Esc.line(_rightAlign(left, right)));
+        } else {
+          for (final l in _wrapMenuName(left.trim(), paperWidth - 1)) {
+            buf.addAll(_Esc.line(' $l'));
+          }
+          buf.addAll(_Esc.line(_rightAlign('  Subtotal', right)));
+        }
+      }
+    }
+
+    buf.addAll(_Esc.line(_divider()));
+  }
 
   void _addShiftMenuSummary(List<int> buf, Map<String, dynamic> report) {
     // Laporan lama belum membawa rincian menu; jangan menyatakannya nol.

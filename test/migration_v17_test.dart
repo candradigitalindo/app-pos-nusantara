@@ -88,7 +88,7 @@ void main() {
   });
 
   test('versi naik (≥17) dan kolom baru tersedia', () async {
-    expect((await db.rawQuery('PRAGMA user_version')).first.values.first, 19);
+    expect((await db.rawQuery('PRAGMA user_version')).first.values.first, 20);
     final queueColumns = (await db.rawQuery('PRAGMA table_info(sync_queue)'))
         .map((c) => c['name']);
     final shiftColumns =
